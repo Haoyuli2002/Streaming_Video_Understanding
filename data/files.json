@@ -1,0 +1,25 @@
+{
+  "version": "47c9043b66a4471ee0b34454c6d93cb1dadfa1f8",
+  "files": [
+    {
+      "file": "Proactive_Caption_Memory/OneStreamer-Core/Flat_captioning/level1_flat_5000.jsonl",
+      "sha256": "03d1dad0a37d877b1fb53f45bf60bd3eb4ee71f47eb6b0d055cc75ec0ad09674",
+      "records": 4983
+    },
+    {
+      "file": "Proactive_Caption_Memory/OneStreamer-Core/Flat_captioning/level2_flat_2500.jsonl",
+      "sha256": "405afcadfcb68c9b48cf6cd4b9fc173f9ae0d31609ce7b3688ded18a3f00def9",
+      "records": 2500
+    },
+    {
+      "file": "Proactive_Caption_Memory/OneStreamer-Core/Hierarchical_captioning/level1_hierarchical_45000.jsonl",
+      "sha256": "0fa52ddf12e30f757864a31bc79d99a784e9589f8baa06752bada4a5893b5ffe",
+      "records": 44962
+    },
+    {
+      "file": "Proactive_Caption_Memory/OneStreamer-Core/Hierarchical_captioning/level2_hierarchical_7500.jsonl",
+      "sha256": "f6771d06c260c85799f45fcbcf91d614d033c38b687ccb068845c0f1c384cc20",
+      "records": 7496
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.venv/
+.env
+.pytest_cache/
+runs/
+checkpoints/
+weights/
+*.safetensors
+*.pt
+*.pth
+*.mp4
+*.zip
+data/*.csv
+data/*.jsonl*

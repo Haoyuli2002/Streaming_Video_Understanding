@@ -1,0 +1,95 @@
+{
+  "version": "event_memory_v1",
+  "stage": "stage1_observe",
+  "stage1_entry": "stage1/train.py",
+  "vision": {
+    "model": "Qwen/Qwen3.5-4B",
+    "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+    "frozen": true,
+    "fps": 1,
+    "frame_sampling": "last frame at or before each integer second, starting at zero",
+    "input_mode": "independent images at source resolution, Qwen smart_resize only",
+    "patch_size": 16,
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2,
+    "min_pixels": 65536,
+    "max_pixels": 16777216,
+    "tokens_per_frame": "image_grid_thw.prod() // (spatial_merge_size ** 2)",
+    "width": 2560
+  },
+  "memory": {
+    "initialization": "instruct_blip_vicuna7b_trimmed.pth",
+    "text_input": false,
+    "num_queries": 32,
+    "hidden_size": 768,
+    "input_adapter": [
+      2560,
+      1408
+    ],
+    "positions": "event-relative sinusoidal seconds followed by trainable linear projection",
+    "cache": "32 x 768 before caption projector plus time range",
+    "caption_projector": [
+      768,
+      2560
+    ],
+    "llm": "Qwen/Qwen3.5-4B",
+    "llm_frozen": true,
+    "lora": false,
+    "prompt": "Describe the visual content of this video event in detail.",
+    "visual_decoder": {
+      "width": 512,
+      "heads": 8,
+      "cross_attention_layers": 1,
+      "query": "time and grid positional encodings",
+      "target": "detached per-frame projected visual tokens before the input adapter"
+    }
+  },
+  "data": {
+    "observe_sources": {
+      "E00": "Flat Level 1",
+      "E01": "Flat Level 2",
+      "E02": "Hierarchical Level 1",
+      "E03": "Hierarchical Level 2"
+    },
+    "sampling": "each training Observe once per epoch, no source or duration rebalancing",
+    "max_frames_per_observe": null,
+    "labels": "data/events.jsonl.gz",
+    "source_fps_field_override": 1,
+    "boundaries_for_training": "Observe intervals [start_s,end_s)",
+    "keep_short_gt": true,
+    "group_key": "video_path parent directory",
+    "split_seed": 31,
+    "split_ratios": [
+      0.9,
+      0.05,
+      0.05
+    ]
+  },
+  "training": {
+    "main": "A",
+    "losses": {
+      "A": "semantic_ce",
+      "B": "visual_cosine_distance",
+      "A+B": "semantic_ce + visual_cosine_distance"
+    },
+    "loss_reduction": "mean over valid targets within each event, then mean over events",
+    "optimizer": "AdamW",
+    "lr": 0.0001,
+    "weight_decay": 0.01,
+    "betas": [
+      0.9,
+      0.999
+    ],
+    "warmup_fraction": 0.03,
+    "schedule": "cosine",
+    "grad_clip_norm": 1.0,
+    "precision": "bf16",
+    "epochs": 1,
+    "effective_batch_events": 128,
+    "seed": 31,
+    "event_order": "same seeded shuffle across arms",
+    "padding": "one unpadded event per microbatch",
+    "caption_loss": "caption tokens and EOS only",
+    "long_events": "exact blockwise cross-attention, no forced cut or truncation"
+  }
+}
