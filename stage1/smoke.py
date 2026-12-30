@@ -8,6 +8,7 @@ import torch
 from backbone import FrozenQwen
 from compressor import Stage1
 from observe import examples
+from train import add_visual_layernorm_argument, select_visual_layernorm
 
 D = Path(__file__).resolve().parent
 BASE = D.parent
@@ -16,10 +17,14 @@ CFG = json.loads((BASE / "config.json").read_text())
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--blip", type=Path)
+    init = parser.add_mutually_exclusive_group()
+    init.add_argument("--blip", type=Path)
+    init.add_argument("--internvideo2", type=Path)
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--cpu-backbone", action="store_true")
     parser.add_argument("--qwen", required=True, type=Path)
     parser.add_argument("--vision-file", type=Path, help="Only for the split safetensors cache")
+    add_visual_layernorm_argument(parser)
     parser.add_argument("--labels", type=Path, default=BASE / CFG["data"]["labels"])
     parser.add_argument("--splits", type=Path, default=BASE / "data/split.csv")
     parser.add_argument("--uid", default="E02.4374")
@@ -28,7 +33,7 @@ def main():
     source.add_argument("--media", type=Path)
     source.add_argument("--sample-map", type=Path)
     args = parser.parse_args()
-    torch.manual_seed(31)
+    torch.manual_seed(CFG["training"]["seed"])
     torch.set_num_threads(5)
     media = args.media or args.sample_map.parent
     event = next(
@@ -45,19 +50,22 @@ def main():
         parser.error(f"Missing video: {event.video}")
     q = FrozenQwen(
         args.qwen,
-        args.device,
+        "cpu" if args.cpu_backbone else args.device,
         torch.bfloat16,
         CFG["memory"]["prompt"],
         args.vision_file,
     )
     print(event, flush=True)
     with torch.no_grad():
-        features = q.encode(event, 1)
+        features = q.encode(event, 2).to(args.device)
     assert features.shape[0] == event.end - event.start and features.shape[-1] == 2560
     print("vision", features.shape, flush=True)
-    model = Stage1(block=1024)
+    visual_layernorm = select_visual_layernorm(args.visual_layernorm)
+    model = Stage1(block=1024, visual_layernorm=visual_layernorm)
     if args.blip:
         model.encoder.init_blip(args.blip)
+    elif args.internvideo2:
+        model.encoder.init_internvideo2(args.internvideo2)
     model.to(args.device)
     z = model.encoder(features)
     assert z.shape == (32, 768)
@@ -70,7 +78,6 @@ def main():
         ("z", z),
         ("query", model.encoder.queries),
         ("adapter", model.encoder.adapter.weight),
-        ("time", model.encoder.time.weight),
         ("caption", model.caption.weight),
         ("cross", model.encoder.layers[0].cross.value.weight),
     ]:
@@ -80,8 +87,11 @@ def main():
     print(
         json.dumps(
             dict(
-                init=str(args.blip or "random"),
+                init=str(args.blip or args.internvideo2 or "random"),
                 memory=list(z.shape),
+                frame_pairs=len(features),
+                fixed_temporal_pe=True,
+                visual_layernorm=visual_layernorm,
                 loss=loss.item(),
                 grad_norms=norms,
                 qwen_frozen=True,

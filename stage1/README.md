@@ -4,34 +4,41 @@
 
 ## 数据流
 
-1. [observe.py](observe.py) 按 split.csv 的 uid、行号和视频路径匹配 events.jsonl.gz。每个 [start_s, end_s) 从起点按整秒采样 1 FPS。若起点没有正好同时间戳的帧，选窗口内的第一帧。随后用采样时刻及之前的最近帧。忽略 release_s、Summary、问题、历史及原标注 fps。标注正文内的时间文本原样保留。
-2. [backbone.py](backbone.py) 用冻结的 Qwen3.5-4B 视觉编码器与 merger 对每帧独立提取特征。原始分辨率经 Qwen 图像处理器对齐。输出形状为 T × H × W × 2560，H、W 是合并后的网格。无全局平均池化。
-3. [compressor.py](compressor.py) 将 2560 维视觉特征投影到 1408 维，加上相对事件起点的正弦时间编码及线性投影。12 层 Q-Former 只输入 32 个学习查询和视觉特征，每隔一层做跨注意力。保留查询分支的 FFN 和 LayerNorm。初始化严格读取 LAVIS InstructBLIP Vicuna-7B 查询分支及 query_tokens。输出为 **32 × 768**。
+1. [observe.py](observe.py) 按 split.csv 的 uid、行号和视频路径匹配 events.jsonl.gz。每个 [start_s, end_s) 从起点每 0.5 秒取一帧，按 2 FPS 采样。若起点没有正好同时间戳的帧，选窗口内的第一帧。随后用采样时刻及之前的最近帧。忽略 release_s、Summary、问题、历史及原标注 fps。标注正文内的时间文本原样保留。
+2. [backbone.py](backbone.py) 将同一 Observe 的相邻采样帧组成不重叠的帧对。输入按 352×192 的像素预算等比缩小，再将宽高四舍五入到 32 的倍数。16∶9 横屏为 352×192，竖屏为 192×352，方形为 256×256。原文件保持不变。Qwen3VLVideoProcessor 关闭二次抽帧。冻结的 Qwen3.5-4B 视觉塔和 merger 每秒输出一组视觉特征。尾部落单时仅重复本段最后一帧。输出形状为 T × H × W × 2560，T 是帧对数，H、W 是合并后的网格。无全局平均池化。
+3. [compressor.py](compressor.py) 将 2560 维视觉特征投影到 1408 维，再对每个 token 的 1408 个通道做 LayerNorm。归一化的缩放和偏置从 1 和 0 开始，与新适配器共同训练。随后为同一组的所有空间 token 加固定正弦时间编码。第 i 对的相对起始时间是 i 秒，从 0 开始。时间编码不含可训练参数。12 层 Q-Former 只输入 32 个学习查询和视觉特征，每隔一层做跨注意力。保留查询分支的 FFN 和 LayerNorm。初始化读取 InternVideo2-Chat 或 LAVIS InstructBLIP Vicuna-7B 的查询分支及 query_tokens。输出为 **32 × 768**。
 4. 方案 A 将 32 个记忆向量投影到 2560 维作为冻结语言模型的连续前缀。固定提示为 “Describe the visual content of this video event in detail.”。仅计算描述和聊天结束符的因果交叉熵。视觉编码器关闭梯度，语言模型只冻结参数，保留输入梯度。每条描述先对有效 token 求均值，再让各事件等权参与优化。
 5. 方案 B 使用时间及二维位置查询，通过宽度 512、8 头的单层交叉注意力从 32 个记忆向量重建视觉特征。目标为适配前的冻结特征，损失为 1 减余弦相似度。A+B 将两个事件级损失相加。B 中不执行语言前向。
 
-每个微批处理一个完整事件，无需 padding。视觉塔按 --frame-batch 分批，跨注意力按 --block 分块，以 logsumexp 合并全局归一化的注意力输出，并在反向时重算各块。不截断至 24 或 32 帧。全部帧特征和适配后的特征仍随时长线性占用显存。
+每个微批处理一个完整事件，无需 padding。视觉塔按 --frame-batch 指定的帧对数分批，跨注意力按 --block 分块，以 logsumexp 合并全局归一化的注意力输出，并在反向时重算各块。不截断至 24 或 32 帧。全部帧特征和适配后的特征仍随时长线性占用显存。
+
+例如 [10, 15) 秒的标注取 (10, 10.5)、(11, 11.5)、(12, 12.5)、(13, 13.5)、(14, 14.5) 五组，一次输出 32 个向量。描述损失监督事件内容，训练中没有边界分类头或切分损失。加载旧检查点时沿用 1 FPS 独立图像和学习式时间投影。新训练从预训练查询分支开始，不能直接使用旧单帧特征缓存代替双帧特征。
 
 ## 安装和运行
 
-先按[仓库说明](../README.md)准备 data/events.jsonl.gz 和 data/split.csv，再进入 stage1 目录。使用 Python 3.12、匹配 GPU 的 PyTorch 和 [依赖版本](requirements.txt)。脚本从本地加载权重。视频、Qwen 和 InstructBLIP 权重需在本地提供。以下环境变量分别指向已解压的视频根目录、完整 Hugging Face 模型快照、LAVIS 检查点和新的训练输出目录。视频根目录下应有 Gemini_New_Annotation/videos_clip。Qwen 参考 revision 为 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a。
+先按[仓库说明](../README.md)准备 data/events.jsonl.gz 和 data/split.csv，再进入 stage1 目录。使用 Python 3.12、匹配 GPU 的 PyTorch 和 [依赖版本](requirements.txt)。训练从本地读取视频、Qwen 和初始化权重。可用下面的脚本单独下载 InternVideo2-Chat 的查询分支。以下环境变量分别指向已解压的视频根目录、完整 Qwen Hugging Face 模型快照、查询分支权重和新的训练输出目录。视频根目录下应有 Gemini_New_Annotation/videos_clip。Qwen 参考 revision 为 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a。
 
 ```bash
+python -m pip install -r requirements.txt
 export MEDIA=/data/OneStreamer
 export QWEN=/models/Qwen3.5-4B
-export BLIP=/models/instruct_blip_vicuna7b_trimmed.pth
+export IV2=../weights/internvideo2-32.safetensors
+python fetch_internvideo2.py "$IV2"  # 已有该权重时跳过
 export RUN=/scratch/observe32-A
-python -m pip install -r requirements.txt
 python -m unittest -v test_stage1
 python train.py audit --media "$MEDIA"
-python smoke.py --qwen "$QWEN" --media "$MEDIA" --blip "$BLIP" --device cuda
-python train.py train --media "$MEDIA" --qwen "$QWEN" --blip "$BLIP" --arm A --run "$RUN"
+python smoke.py --qwen "$QWEN" --media "$MEDIA" --internvideo2 "$IV2" --device cuda
+python train.py train --media "$MEDIA" --qwen "$QWEN" --internvideo2 "$IV2" --arm A --run "$RUN"
 python train.py eval --media "$MEDIA" --qwen "$QWEN" --arm A --checkpoint "$RUN/epoch-001.pt"
 ```
 
+[fetch_internvideo2.py](fetch_internvideo2.py) 从 [InternVideo2-Chat 固定版本](https://huggingface.co/OpenGVLab/InternVideo2_Chat_8B_InternLM2_5/tree/095df6f950d5cebcda3bb841aa0dab067f8255b0) 按范围读取 255 个张量，包含 32 个主查询和查询分支，共 105,162,240 个参数。跳过额外 64 个查询、文本分支以及原模型的视觉和语言底座。接入 Qwen 的视觉适配和描述投影使用新初始化。训练计划记录初始化文件的 SHA-256。对照实验可将 --internvideo2 "$IV2" 替换为 --blip /models/instruct_blip_vicuna7b_trimmed.pth。两者与 --checkpoint 互斥。
+
 audit 统计训练路径存在性，不逐条解码。训练入口发现缺文件直接停止。未指定初始权重时不会隐式改用随机初始化。可先用独立目录、--limit 2 --batch 2 跑小样本。B、A+B 分别用 --arm B 和 --arm A+B 在不同目录从相同初始权重开始。
 
-[train.py](train.py) 默认单卡 CUDA BF16，AdamW，1 轮，学习率 1e-4，权重衰减 0.01，3% 预热，余弦衰减，梯度裁剪 1.0，随机种子 31。每 128 个事件更新一次，最后一批按实际事件数求均值。193,985 条训练标注对应 1,516 次更新。验证只用 validation，保留 test 与 development。每步记录 metrics.jsonl，默认每 100 步并在每轮结束保存参数、优化器、步数和随机数状态。检查点不包含 Qwen。
+[train.py](train.py) 默认单卡 CUDA BF16，串行处理 16 个事件后更新一次。使用 [StreamReady 训练配置](https://github.com/shehreen3764azad/StreamReady/blob/main/lavis/projects/streamready/train.yaml) 的 AdamW、β=(0.9, 0.999)、权重衰减 0.05（偏置和归一化参数除外）、5 轮、训练种子 42。只记录梯度范数并检查非有限值。数据划分种子保持 31。
+
+预热按全部轮次的优化器更新总数计算，取 10% 向上取整。从 1e-8 线性增加到 2e-5，之后按更新步做余弦衰减，最低学习率参数为 0。按全局更新序号恢复学习率，显存拆批不改变调度。验证只用 validation，保留 test 与 development。每步记录 metrics.jsonl，默认每 100 步并在每轮结束保存参数、优化器、步数和随机数状态。检查点不包含 Qwen。
 
 ```bash
 python train.py train --media "$MEDIA" --qwen "$QWEN" --arm A --run "$RUN" \
@@ -39,6 +46,40 @@ python train.py train --media "$MEDIA" --qwen "$QWEN" --arm A --run "$RUN" \
 ```
 
 恢复时选择最近的完整检查点，保持训练设置、数据和底座路径相同。如需从早期步骤分支，使用新目录以免与已有文件重名。可调 --frame-batch 和 --block 控制单次计算规模，训练中途恢复时与原设置保持一致。
+
+## Mac 试训与损失曲线
+
+先在当前进程确认 `torch.backends.mps.is_available()`。在统一内存有限的 Mac 上，`--device mps --cpu-backbone` 将 Q-Former 和投影层放在 GPU，将冻结的 Qwen 放在 CPU。语言模型的梯度通过连续前缀回到投影层。词表投影每次转换 16,384 行权重，避免一次性展开整张 FP32 权重表。下面命令假定标注与本地视频一一对应且包含独立验证集。使用拆分底座时还要传 `--vision-file`。
+
+```bash
+python train.py train --media "$MEDIA" --qwen "$QWEN" --internvideo2 "$IV2" \
+  --labels "$LABELS" --splits "$SPLITS" --arm A --device mps --cpu-backbone --mps-stats \
+  --batch 1 --frame-batch 1 --eval-every 2 --eval-limit 4 --run "$RUN"
+```
+
+- `--mps-stats` 在每次更新的计算期间通过 macOS 的 ioreg 约每 0.5 秒采样一次整机 GPU 的 Device Utilization %，原始数据写入 `gpu.csv`。日志包含每步的样本数、均值、峰值和时长。其他应用也会影响读数，采样窗口不含验证或保存检查点的耗时。无法读取时发出警告并保留空值。
+- `--eval-every N` 在初始化、每 N 次更新和最后一次更新后，关闭 dropout，分别对固定的训练和验证样本计算事件平均损失。每个划分按清单顺序取前 `--eval-limit` 条，默认上限 16。验证不更新参数。默认 `--eval-every 0` 仅记录训练日志。
+- `metrics.jsonl` 保留每步更新前的训练 batch 损失和指定更新后的复测值。启用复测时自动刷新 `loss.csv` 和 `loss.png`。左图显示固定样本均值，右图为各步实际训练 batch 的损失。没有复测的步数对应 CSV 空值。可用 `python curves.py "$RUN"` 从日志重绘。
+- `eval` 可传 `--internvideo2` 或 `--blip` 测量第 0 步基线，或传 `--checkpoint` 测量已训练模型。恢复训练时需保持初始化后的运行配置、复测间隔和样本数上限一致。
+
+## Apple Silicon 本地 80/10/10 训练和评测
+
+在仓库根目录执行下列命令。`OBSERVE100` 下需有 `events.jsonl.gz`、`split.csv` 和 `media/`。该入口读取项目本地拆分存储的 Qwen 权重，`QWEN_TEXT` 下含配置、分词器和 `text1.safetensors`、`text2.safetensors`，`VISION` 指向对应的视觉权重文件。
+
+```bash
+python stage1/run_observe.py @stage1/observe100-next.args --data "$OBSERVE100" \
+  --qwen "$QWEN_TEXT" --vision "$VISION" --init weights/internvideo2-32.safetensors
+```
+
+- 用标注的 Observe 区间，2 FPS，连续两帧一组。ViT 和 Q-Former 在 MPS 上运行，训练和 NTP 评测时冻结的语言模型在 CPU 上计算损失。训练时梯度通过语言模型传回 32 个查询及其投影。
+- 共 5 轮。按 42 加从 0 开始的轮次重新打乱，每 16 条按时长排序。默认 BS=2、GA=8、EBS=16，769 个事件每轮 49 次更新，合计 245 次。每轮最后 1 个事件单独更新，按实际数量归一化。245 次更新中前 25 次预热。根据填充后的长度将大批拆开，保留完整事件。每次更新的实际微批大小见 `metrics.jsonl` 中的 `microbatches`。
+- 第 0 步、每 20 步和末步关闭 dropout，复测固定的 2 条训练和 2 条验证短事件。`loss.png` 和 `loss.csv` 同时记录固定样本和逐步训练损失。`gpu.csv` 记录整机 GPU 利用率。
+- 第 1 步、每 5 步和每轮末步替换 `latest.pt`，再次使用同一配置和目录可恢复。训练完成后依次评测全部验证和测试样本，结果写入 `evaluation.json`。逐事件交叉熵见 `validation.jsonl` 和 `test.jsonl`。统计包括 EOS，分别按事件等权和按有效目标 token 等权汇总。
+- 完整验证和测试单独使用 `--eval-batch-size`（默认 2，可选 8、4、2、1）。先按时长和文本长度排序，填充后每批最多 124 个一秒组、1,024 个语言模型输入 token。超过预算的单个事件仍完整处理。ViT 逐事件编码，Q-Former 和语言模型按批处理。如遇内存不足或非有限损失，当前划分的批量上限减半并重试，单样本仍失败则报错。训练和固定样本复测不受影响。
+- `status.json` 中的 `microbatch` 和 `events` 对应当前评测批次。每批完成后按原始清单顺序原子写入已完成事件，续跑按事件 ID 跳过已有结果。可在续跑时调整评测批量上限。
+- Test 的每个事件都保存两种结果。使用同一份 32 个投影向量，按真实描述前缀（teacher forcing）计算逐目标 token 的平均交叉熵 `ntp_loss`（等于旧字段 `caption_ce`，包含 EOS），再用固定提示词和全新的解码缓存贪心生成。生成分支不输入真实描述，无跨事件历史。Validation 仅计算交叉熵。
+- Test 先写入 `test_ntp.jsonl` 和 `test_prefixes/`（每条 32 × 2560，BF16）。随后释放视觉塔和 Q-Former，用等长的视觉前缀重新组批。默认 `--generation-device auto` 优先使用 MPS 原生 BF16，加载前在推荐工作集内为解码预留 2 GiB。可捕获的内存不足会触发降批，单条仍失败或设备不兼容时自动切回 CPU。也可用 `--generation-device cpu` 或 `mps` 固定设备。每条生成记录的 `generation_device` 标明实际设备。两个阶段分别支持断点恢复。
+- `test.jsonl` 每行含 `event`、`video`、`start`、`end`、`gt_caption`、`generated_caption`、`ntp_loss`、`caption_ce`、`targets`、`generated_tokens` 和 `finish_reason`。时间单位为秒。生成到 EOS 或最多 192 个新 token 为止，结束原因分别记为 `eos` 和 `length`。生成 token 数不含 EOS。旧版只有 loss 的 Test 行会重新评测。解码进度见 `status.json`，完整测试后 `evaluation.json` 汇总生成数量、截断和空文本数量。
 
 ## 下游复用
 
@@ -56,7 +97,38 @@ with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
 
 ## 实测范围
 
-- 本地训练索引含 19,386 个视频片段、193,985 条 Observe、5,205,410 个采样点。E00 至 E03 依次有 6,968、9,293、152,983、24,741 条。十个抽样视频的全部 120 段实解码得到 3,413 帧。
-- smoke.py 默认选择训练样本 E02.4374 的第 6 个 Observe。用 --uid 和 --index 更换样本，序号从 0 开始。省略 --blip 可用随机初始化的 Q-Former 验证梯度。该检查不执行优化器更新。
-- 真实 Qwen3.5-4B 的 CPU 检查使用 E02.4374 第 6 个 Observe，87–91 秒，4 × 17 × 30 × 2560 → 32 × 768。查询、输入适配、时间投影、跨注意力和语言投影梯度均非零，底座无参数梯度。CPU 采用 FP32 视觉塔和逐层 FP32 矩阵乘法适配 BF16 权重。
-- 7 项 CPU 单元测试覆盖标注切分、长序列分块前后输出与梯度、权重映射、因果标签、冻结反传、三种损失、优化器更新和恢复。小维度 812 帧测试不代表全分辨率显存测试。尚未在真实 InstructBLIP 权重或 CUDA 全量数据上验证训练效果。
+- 本地训练索引含 19,386 个视频片段、193,985 条 Observe、5,205,410 个一秒组（2 FPS 下共 10,410,820 帧）。E00 至 E03 依次有 6,968、9,293、152,983、24,741 条。历史清单中的 frames_1fps 表示一秒组数。
+- smoke.py 默认选择训练样本 E02.4374 的第 6 个 Observe。用 --uid 和 --index 更换样本，序号从 0 开始。同时省略 --blip 和 --internvideo2 可用随机初始化的 Q-Former 验证梯度。该检查不执行优化器更新。
+- 旧版 1 FPS 的 CPU 检查使用 E02.4374 第 6 个 Observe，87–91 秒，4 × 17 × 30 × 2560 → 32 × 768。查询、输入适配、时间投影、跨注意力和语言投影梯度均非零，底座无参数梯度。CPU 采用 FP32 视觉塔和逐层 FP32 矩阵乘法适配 BF16 权重。
+- CPU 单元测试覆盖标注切分、长序列分块前后输出与梯度、权重映射、因果标签、冻结反传、三种损失、优化器更新和恢复。小维度 812 帧测试不代表全分辨率显存测试。尚未在真实 InstructBLIP 权重或 CUDA 全量数据上验证训练效果。
+
+## 关闭额外时间编码的对照
+
+在 run_observe.py 中加 `--no-temporal-pe` 可跳过正弦时间编码。ViT 继续使用 2 FPS 成对输入。计划在 `memory.positions` 记录 `none`，通用 eval、单独测试和 Stage 2 加载编码器时都沿用该设置。历史 1 FPS 检查点继续使用其学习式时间投影。
+
+新实验用独立的 `--run` 目录，保留原来的训练参数、`--subset` 和模型路径。加入 `--cache-vision --cached-lm mps --vision-cache-from <原运行目录> --no-temporal-pe --test-device mps` 可从 InternVideo2 初始化并复用冻结 ViT 的特征。训练前核验数据划分、标注、视觉配置、权重指纹和每个缓存张量。训练和测试结果都写入新目录。
+
+## 视觉归一化与单视频过拟合
+
+新训练默认启用视觉 LayerNorm，可用 `--no-visual-layernorm` 建立对照。归一化使用新的仿射参数，InternVideo2 初始化文件仍只提供查询分支。评测从 checkpoint 恢复结构，历史 checkpoint 沿用原有路径。启用归一化的实验从初始化权重开始，在新目录训练。ViT 缓存保存在视觉适配器之前，可继续使用。
+
+在 [overfit_observe.py](overfit_observe.py) 中，时间编码默认关闭，`--temporal-pe` 可开启。第一组归一化对照沿用原实验的学习率和调度。若需要单独检验更长的过拟合训练，可加 `--no-dropout --no-lr-decay`，用 `--epochs` 指定轮数。19 条事件在 EBS 16 下每轮更新 2 次，150 轮对应 300 次更新。加 `--no-lr-decay` 时线性预热结束后保持 2e-5。对照结果同时查看原配与交换前缀的 NTP loss，以及自由生成的内容。
+
+## MPS 测试
+
+在原运行参数上追加 `--test-device mps`，测试的 ViT、Q-Former、描述投影和语言模型都在 MPS 上运行。保存每个事件的前缀和 NTP Loss 后，释放视觉塔和压缩模块，复用同一份语言模型做自由生成。显存不足时先减小批量，单个事件仍无法运行时会报错。使用 `--cached-lm mps` 续训时默认启用这一测试路径。
+
+已有最终检查点时，追加 `--test-only --test-device mps` 可直接评测。程序核对训练计划和训练步数，只加载压缩模块权重，跳过优化器。用 test.jsonl 中的 `ntp_device` 和 `generation_device` 核对每个事件的执行设备。
+
+## 按视频抽样
+
+给 run_observe.py 传入 `--subset subset.json`，文件含 train、test 两个视频 UID 数组。省略 validation 会关闭全部验证及固定样本复测。加 `--cache-vision` 可在当前运行目录复用冻结 ViT 特征。10 个训练视频的 102 条事件在 EBS 16 下每轮更新 7 次，5 轮共 35 次，前 4 次预热。
+
+## 在训练缓存完整后切换设备
+
+保留原来的训练参数和运行目录，包括 `--cache-vision`。仅在跳过验证且训练集已有完整特征和检查点时使用下列选项。
+
+- `--cached-lm cpu --benchmark-update` 从 latest.pt 恢复，卸载视觉塔，计时一次完整更新。结果写在 benchmark-cpu 子目录，退出时丢弃该次参数更新。
+- `--cached-lm mps` 从同一检查点继续训练。冻结的 BF16 语言模型常驻 MPS，在反向传播时逐层重算激活。训练期间只读视觉缓存，测试阶段重新加载视觉塔。使用 `--cached-lm cpu` 可恢复到 CPU 语言模型并继续读取缓存。
+
+plan.json 保留首次运行的配置。device_history.jsonl 记录续训时的设备配置，metrics.jsonl 记录每次更新的实际设备、微批耗时和内存采样。比较相同 update 的 events 和 microbatches 是否一致，再计算速度比。耗时含优化器更新，不含加载模型和保存检查点。

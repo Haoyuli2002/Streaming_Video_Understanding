@@ -1,4 +1,4 @@
-"""InstructBLIP query-only path, without its language or vision backbone."""
+"""BLIP-compatible query-only path, without its language or vision backbone."""
 
 from pathlib import Path
 import math
@@ -27,32 +27,36 @@ class Attention(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
     def split(self, x):
-        return x.reshape(len(x), self.heads, -1).transpose(0, 1)
+        return x.unflatten(-1, (self.heads, -1)).transpose(-3, -2)
 
-    def part(self, q, context):
+    def part(self, q, context, valid=None):
         k, v = self.split(self.key(context)), self.split(self.value(context))
         # Accumulate softmax statistics in fp32, even under CUDA autocast.
         with torch.autocast(device_type=q.device.type, enabled=False):
-            scores = (q.float() @ k.float().transpose(1, 2)) / math.sqrt(q.size(-1))
+            scores = (q.float() @ k.float().transpose(-2, -1)) / math.sqrt(q.size(-1))
+            if valid is not None:
+                # A fully padded later block gets zero weight in the log-sum-exp merge.
+                scores = scores.masked_fill(~valid[:, None, None, :], -10000.0)
             mean = self.dropout(scores.softmax(-1)) @ v.float()
             return mean, scores.logsumexp(-1, keepdim=True)
 
-    def forward(self, x, context, block):
+    def forward(self, x, context, block, valid=None):
         q = self.split(self.query(x))
         # Merge conditional means by their partition functions. No local top-k.
         result = None
-        for c in context.split(block):
-            if torch.is_grad_enabled() and len(context) > block:
-                part, log_z = checkpoint(self.part, q, c, use_reentrant=False)
+        for i, c in enumerate(context.split(block, dim=-2)):
+            mask = None if valid is None else valid[:, i * block:(i + 1) * block]
+            if torch.is_grad_enabled() and (context.size(-2) > block or valid is not None):
+                part, log_z = checkpoint(self.part, q, c, mask, use_reentrant=False)
             else:
-                part, log_z = self.part(q, c)
+                part, log_z = self.part(q, c, mask)
             if result is None:
                 result, log_total = part, log_z
             else:
                 new_total = torch.logaddexp(log_total, log_z)
                 result = result * (log_total - new_total).exp() + part * (log_z - new_total).exp()
                 log_total = new_total
-        out = result.transpose(0, 1).reshape(len(x), -1)
+        out = result.transpose(-3, -2).flatten(-2)
         return self.norm(x + self.dropout(self.dense(out)))
 
 
@@ -66,21 +70,24 @@ class Layer(nn.Module):
         self.norm = nn.LayerNorm(width, eps=1e-12)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x, visual, block):
-        x = self.attention(x, x, len(x))
+    def forward(self, x, visual, block, valid=None):
+        x = self.attention(x, x, x.size(-2))
         if self.cross is not None:
-            x = self.cross(x, visual, block)
+            x = self.cross(x, visual, block, valid)
         return self.norm(x + self.dropout(self.down(F.gelu(self.up(x)))))
 
 
 class Compressor(nn.Module):
     def __init__(
-        self, *, visual=2560, context=1408, width=768, heads=12, depth=12, dropout=0.1, block=4096
+        self, *, visual=2560, context=1408, width=768, heads=12, depth=12, dropout=0.1, block=4096,
+        project_time=False, temporal_pe=True, visual_layernorm=False,
     ):
         super().__init__()
         self.block = block
+        self.temporal_pe = temporal_pe
         self.adapter = nn.Linear(visual, context)
-        self.time = nn.Linear(context, context, bias=False)
+        self.vision_layernorm = nn.LayerNorm(context, eps=1e-12) if visual_layernorm else nn.Identity()
+        self.time = nn.Linear(context, context, bias=False) if project_time else nn.Identity()
         self.queries = nn.Parameter(torch.empty(32, width))
         self.norm = nn.LayerNorm(width, eps=1e-12)
         self.dropout = nn.Dropout(dropout)
@@ -117,32 +124,66 @@ class Compressor(nn.Module):
         # Load all query-path tensors strictly. Ignore unused text branches and task heads.
         state = torch.load(Path(path), map_location="cpu", weights_only=True)
         state = state.get("model", state)
+        self._load_query_branch(state)
+
+    @torch.no_grad()
+    def init_internvideo2(self, path):
+        """Load the 32 main queries; omit extra queries, text FFNs and embeddings."""
+        from safetensors.torch import load_file
+
+        weights = load_file(path, device="cpu")
+        self._load_query_branch({
+            key: weights[key.replace("Qformer.", "qformer.")] for key in self.lavis_mapping().values()
+        })
+
+    def _load_query_branch(self, state):
         params = dict(self.named_parameters())
         mapping = self.lavis_mapping()
-        assert set(mapping) == {k for k in params if not k.startswith(("adapter.", "time."))}
+        assert set(mapping) == {
+            k for k in params if not k.startswith(("adapter.", "vision_layernorm.", "time."))
+        }
         for name, source in mapping.items():
             w = state[source]
             if name == "queries" and w.ndim == 3:
                 w = w.squeeze(0)
             if w.shape != params[name].shape:
                 raise ValueError(f"Bad shape for {source}: {w.shape}")
+            if not torch.isfinite(w).all():
+                raise ValueError(f"Nonfinite initialization: {source}")
             params[name].copy_(w)
+
+    def prepare_visual(self, frames):
+        if frames.ndim != 4 or not frames.numel():
+            raise ValueError("Expected non-empty [T,H,W,C] features")
+        # Bound conversion workspace and avoid allocating a full fp32 video on CUDA.
+        def project(chunk):
+            projected = self.adapter(
+                chunk if torch.is_autocast_enabled(chunk.device.type) else chunk.float()
+            )
+            return self.vision_layernorm(projected)
+
+        visual = torch.cat([project(c) for c in frames.flatten(0, 2).split(self.block)])
+        if not self.temporal_pe:
+            return visual
+        t = torch.arange(len(frames), device=frames.device)
+        times = self.time(position(t, self.adapter.out_features))
+        return (visual.view(len(t), -1, visual.size(-1)) + times[:, None]).flatten(0, 1)
+
+    def batch(self, events):
+        """One query bank per example. Mask padding, including fully padded trailing blocks."""
+        visual_list = [self.prepare_visual(event) for event in events]
+        lengths = torch.tensor([len(x) for x in visual_list], device=self.queries.device)
+        visual = nn.utils.rnn.pad_sequence(visual_list, batch_first=True)
+        del visual_list
+        valid = torch.arange(visual.size(1), device=visual.device)[None] < lengths[:, None]
+        x = self.dropout(self.norm(self.queries).expand(len(events), -1, -1))
+        for layer in self.layers:
+            x = layer(x, visual, self.block, valid)
+        return x
 
     def forward(self, frames):
         """One unpadded event [T,H,W,2560] -> [32,768], before caption projection."""
-        if frames.ndim != 4 or not frames.numel():
-            raise ValueError("Expected non-empty [T,H,W,C] features")
-        t = torch.arange(len(frames), device=frames.device)
-        times = self.time(position(t, self.time.in_features))
-
-        # Bound conversion workspace and avoid allocating a full fp32 video on CUDA.
-        def project(chunk):
-            return self.adapter(
-                chunk if torch.is_autocast_enabled(chunk.device.type) else chunk.float()
-            )
-
-        visual = torch.cat([project(c) for c in frames.flatten(0, 2).split(self.block)])
-        visual = (visual.view(len(t), -1, visual.size(-1)) + times[:, None]).flatten(0, 1)
+        visual = self.prepare_visual(frames)
         x = self.dropout(self.norm(self.queries))
         for layer in self.layers:
             x = layer(x, visual, self.block)
@@ -205,10 +246,25 @@ class Stage1(nn.Module):
         return losses
 
 
+def encoder_checkpoint_options(checkpoint):
+    """Recover the visual input path of a saved Stage 1 model."""
+    weights = checkpoint["model"]
+    plan = checkpoint.get("plan", {})
+    norm = "encoder.vision_layernorm.weight" in weights
+    if "visual_layernorm" in plan and plan["visual_layernorm"] != norm:
+        raise ValueError("Vision LayerNorm setting does not match checkpoint tensors")
+    return dict(
+        project_time="encoder.time.weight" in weights,
+        temporal_pe=plan.get("memory", {}).get("positions") != "none",
+        visual_layernorm=norm,
+    )
+
+
 def load_encoder(path, device="cpu", block=4096):
     """For Stage 2, read only the encoder tensors out of an unmodified Stage 1 checkpoint."""
-    weights = torch.load(path, weights_only=True, map_location="cpu", mmap=True)["model"]
-    encoder = Compressor(block=block)
+    checkpoint = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
+    weights = checkpoint["model"]
+    encoder = Compressor(block=block, **encoder_checkpoint_options(checkpoint))
     encoder.load_state_dict(
         {k.removeprefix("encoder."): v for k, v in weights.items() if k.startswith("encoder.")},
         strict=True,

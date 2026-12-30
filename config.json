@@ -1,24 +1,28 @@
 {
-  "version": "event_memory_v1",
+  "version": "event_memory_v3_352",
   "stage": "stage1_observe",
   "stage1_entry": "stage1/train.py",
   "vision": {
     "model": "Qwen/Qwen3.5-4B",
     "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
     "frozen": true,
-    "fps": 1,
-    "frame_sampling": "last frame at or before each integer second, starting at zero",
-    "input_mode": "independent images at source resolution, Qwen smart_resize only",
+    "fps": 2,
+    "frame_sampling": "event-relative half seconds, last in-window frame at or before each target (first in-window at left edge)",
+    "input_mode": "non-overlapping frame pairs within each Observe, aspect-aware resize to nearest 32px grid",
     "patch_size": 16,
     "spatial_merge_size": 2,
     "temporal_patch_size": 2,
-    "min_pixels": 65536,
-    "max_pixels": 16777216,
-    "tokens_per_frame": "image_grid_thw.prod() // (spatial_merge_size ** 2)",
-    "width": 2560
+    "min_pixels": 4096,
+    "max_pixels": 25165824,
+    "width": 2560,
+    "tokens_per_pair": "video_grid_thw.prod() // (spatial_merge_size ** 2) for one pair",
+    "target_wh": [
+      352,
+      192
+    ]
   },
   "memory": {
-    "initialization": "instruct_blip_vicuna7b_trimmed.pth",
+    "initialization": "internvideo2-32.safetensors",
     "text_input": false,
     "num_queries": 32,
     "hidden_size": 768,
@@ -26,7 +30,7 @@
       2560,
       1408
     ],
-    "positions": "event-relative sinusoidal seconds followed by trainable linear projection",
+    "positions": "fixed sinusoidal PE at event-relative pair starts in seconds",
     "cache": "32 x 768 before caption projector plus time range",
     "caption_projector": [
       768,
@@ -54,7 +58,7 @@
     "sampling": "each training Observe once per epoch, no source or duration rebalancing",
     "max_frames_per_observe": null,
     "labels": "data/events.jsonl.gz",
-    "source_fps_field_override": 1,
+    "source_fps_field_override": 2,
     "boundaries_for_training": "Observe intervals [start_s,end_s)",
     "keep_short_gt": true,
     "group_key": "video_path parent directory",
@@ -74,22 +78,27 @@
     },
     "loss_reduction": "mean over valid targets within each event, then mean over events",
     "optimizer": "AdamW",
-    "lr": 0.0001,
-    "weight_decay": 0.01,
+    "lr": 2e-05,
+    "weight_decay": 0.05,
     "betas": [
       0.9,
       0.999
     ],
-    "warmup_fraction": 0.03,
-    "schedule": "cosine",
-    "grad_clip_norm": 1.0,
+    "schedule": "linear_warmup_update_cosine",
+    "grad_clip_norm": null,
     "precision": "bf16",
-    "epochs": 1,
-    "effective_batch_events": 128,
-    "seed": 31,
+    "epochs": 5,
+    "effective_batch_events": 16,
+    "seed": 42,
     "event_order": "same seeded shuffle across arms",
     "padding": "one unpadded event per microbatch",
     "caption_loss": "caption tokens and EOS only",
-    "long_events": "exact blockwise cross-attention, no forced cut or truncation"
+    "long_events": "exact blockwise cross-attention, no forced cut or truncation",
+    "warmup_lr": 1e-08,
+    "warmup_fraction": 0.1,
+    "min_lr": 0.0,
+    "batch_size": 2,
+    "gradient_accumulation_steps": 8,
+    "eval_batch_size": 2
   }
 }

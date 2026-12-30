@@ -2,7 +2,7 @@
 
 [Stage 1 训练说明](stage1/README.md) · [训练入口](stage1/train.py) · [模型](stage1/compressor.py) · [实验配置](config.json)
 
-使用冻结的 Qwen3.5-4B 和无问题输入的 Q-Former，将任意长度的 Observe 片段压缩成 32 × 768 个特征值。训练直接按 OneStreamer 的 Observe 起止时间采样，在线切分和检索留到后续阶段。
+使用冻结的 Qwen3.5-4B 和无问题输入的 Q-Former，将任意长度的 Observe 片段压缩成 32 × 768 个特征值。训练按 OneStreamer 的 Observe 起止时间以 2 FPS 采样，每对相邻帧联合编码一次，再经视觉适配、LayerNorm 和固定正弦时间编码送入 Q-Former。在线切分和检索留到后续阶段。
 
 ## 准备标注
 

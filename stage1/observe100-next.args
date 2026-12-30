@@ -1,0 +1,4 @@
+--microbatch=2
+--eval-batch-size=2
+--grad-accum=8
+--run=runs/observe100-352x192-bs2-ga8-5ep

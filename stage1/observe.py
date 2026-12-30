@@ -18,6 +18,11 @@ class Observe:
     caption: str
 
 
+def full_epoch_updates(event_count, epochs, effective_batch):
+    """Keep full updates while carrying event tails across epochs."""
+    return event_count * epochs // effective_batch
+
+
 def examples(labels, splits, media, split, sample_map=None):
     """The optional mapping resolves the numbered files from the local ten-clip audit."""
     if split not in ("train", "validation", "test", "development"):
@@ -60,8 +65,11 @@ def examples(labels, splits, media, split, sample_map=None):
         raise ValueError(f"{len(rows)} clips not found in labels")
 
 
-def frames(event):
-    """One RGB image per integer second, never decoding a target from the next event."""
+def frames(event, fps=1):
+    """Sample within [start,end). Legacy image callers use 1 Hz, paired training uses 2 Hz."""
+    if fps not in (1, 2):
+        raise ValueError("Expected 1 or 2 FPS")
+    period = Fraction(1, fps)
     import av
 
     with av.open(str(event.video)) as container:
@@ -85,11 +93,11 @@ def frames(event):
                 last = frame
             while second < t:
                 yield last.to_ndarray(format="rgb24")
-                second += 1
+                second += period
             last = frame
             if second == t:
                 yield frame.to_ndarray(format="rgb24")
-                second += 1
+                second += period
             if second >= event.end:
                 return
         if last is None or (last.pts - origin) * tick < event.end - 1:
@@ -98,4 +106,4 @@ def frames(event):
             )
         while second < event.end:
             yield last.to_ndarray(format="rgb24")
-            second += 1
+            second += period
