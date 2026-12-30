@@ -119,7 +119,7 @@ def save_progress(directory, net, optimizer, step, plan):
             previous.unlink()
 
 
-def preflight(net, optimizer, frozen, batches, features, captions, lengths):
+def preflight(net, optimizer, frozen, batches, features, captions, lengths, boundaries=None):
     micros = [micro for batch in batches for micro in pack_update(batch, BATCH_SIZE, lengths, features)]
 
     def visual_tokens(micro):
@@ -134,7 +134,8 @@ def preflight(net, optimizer, frozen, batches, features, captions, lengths):
     probe = [worst_visual, worst_text, worst_combined, worst_visual]
     torch.cuda.reset_peak_memory_stats()
     start = time.monotonic()
-    loss = update(net, optimizer, frozen, captions, probe).item()
+    losses = update(net, optimizer, frozen, captions, probe, boundaries=boundaries)
+    loss = (sum(losses) if boundaries else losses).item()
     torch.cuda.synchronize()
     if not float("-inf") < loss < float("inf"):
         raise FloatingPointError("Nonfinite Observe10 preflight loss")
@@ -145,14 +146,17 @@ def preflight(net, optimizer, frozen, batches, features, captions, lengths):
 
 
 @torch.no_grad()
-def evaluate_test(net, frozen, bundle, test, total, *, split="test"):
+def evaluate_test(net, frozen, bundle, test, total, *, split="test", feature_root=None):
     frozen.vision.cuda()
     features, captions, metadata = {}, {}, {}
     for row in test:
         key = row["event"]
         uid, index = key.split("/")
         example = Observe(uid, int(index), bundle / row["file"], row["start_s"], row["end_s"], row["caption"])
-        features[key] = frozen.encode(example, frame_batch=8)
+        if feature_root is None:
+            features[key] = frozen.encode(example, frame_batch=8)
+        else:
+            features[key] = cached_feature(frozen, example, Path(feature_root) / f"{split}-features")
         captions[key] = example.caption
         metadata[key] = {"start_s": example.start, "end_s": example.end}
     park_vision(frozen, keep_vision=split == "validation")
@@ -161,6 +165,10 @@ def evaluate_test(net, frozen, bundle, test, total, *, split="test"):
     lengths = {key: prompt_tokens + len(frozen.ids(caption)) for key, caption in captions.items()}
     summary, rows = evaluate(net, frozen, features, captions, lengths, total,
                              generate=split == "test", swap=split == "test")
+    if hasattr(net, "segmentation"):
+        from segmentation import evaluate_boundaries
+        net.eval()
+        summary["segmentation"] = evaluate_boundaries(net, test, features)
     return {**summary, "split": split, "videos": len({k.split("/")[0] for k in features})}, [
         {**row, **metadata[row["event"]]} for row in rows
     ]
@@ -170,13 +178,27 @@ def cache_path(directory, example):
     return directory / f"{example.uid}_{example.index}.pt"
 
 
-def cached_feature(frozen, example, directory):
+def cached_feature(frozen, example, directory, source=None):
+    directory.mkdir(parents=True, exist_ok=True)
     path = cache_path(directory, example)
     if not path.exists():
-        pending = path.with_suffix(".partial")
-        torch.save(frozen.encode(example, frame_batch=8).cpu(), pending)
-        pending.replace(path)
-    tensor = torch.load(path, weights_only=True, map_location="cpu")
+        with tempfile.NamedTemporaryFile(dir=directory, suffix=".partial", delete=False) as tmp:
+            pending = Path(tmp.name)
+        try:
+            if source is not None and source.is_file():
+                shutil.copyfile(source, pending)
+            else:
+                torch.save(frozen.encode(example, frame_batch=8).cpu(), pending)
+            tensor = load_feature(pending, example)
+            pending.replace(path)
+            return tensor
+        finally:
+            pending.unlink(missing_ok=True)
+    return load_feature(path, example)
+
+
+def load_feature(path, example, *, mmap=False):
+    tensor = torch.load(path, weights_only=True, map_location="cpu", mmap=mmap)
     if tensor.ndim != 4 or tensor.size(0) != example.end - example.start or tensor.size(-1) != 2560:
         raise ValueError(f"Invalid visual cache at {path.name}")
     return tensor
@@ -192,24 +214,28 @@ def collect_train_features(frozen, rows, bundle, durable_cache, scratch, feature
         example = Observe(uid, int(index), bundle / row["file"], row["start_s"], row["end_s"], row["caption"])
         durable = cache_path(durable_cache, example)
         if not durable.exists():
-            cached_feature(frozen, example, durable_cache)
+            cached_feature(frozen, example, durable_cache, bundle / "cached" / durable.name)
             pending += 1
         local = scratch / durable.name
         shutil.copyfile(durable, local)
-        features[key] = torch.load(local, map_location="cpu", weights_only=True, mmap=True)
+        features[key] = load_feature(local, example, mmap=True)
         captions[key] = example.caption
         if pending >= FEATURE_SAVE_INTERVAL or (done == len(rows) and pending):
             yield "feature_checkpoint", {"split": "train", "done": done, "total": len(rows)}
             pending = 0
 
 
-def train(bundle, snapshot, checkpoint_directory, total, code_revision=None):
+def train(bundle, snapshot, checkpoint_directory, total, code_revision=None, *, feature_root=None):
     bundle = Path(bundle)
     checkpoint_directory = Path(checkpoint_directory)
     test_manifest = bundle / "test-events.json"
     test = json.loads(test_manifest.read_text()) if test_manifest.exists() else None
     validation_manifest = bundle / "validation-events.json"
     validation = json.loads(validation_manifest.read_text()) if validation_manifest.exists() else None
+    joint = feature_root is not None
+    if joint and not validation:
+        raise ValueError("Joint segmentation requires Observe100")
+    cache = Path(feature_root) if joint else checkpoint_directory
     if validation:
         training = json.loads((bundle / "events.json").read_text())
         if len(training) != 769 or len(validation) != 94:
@@ -220,7 +246,7 @@ def train(bundle, snapshot, checkpoint_directory, total, code_revision=None):
         features, captions = {}, {}
         yield "status", {"phase": "encoding_train", "step": 0, "total": total}
         scratch = tempfile.TemporaryDirectory()
-        yield from collect_train_features(frozen, training, bundle, checkpoint_directory / "train-features",
+        yield from collect_train_features(frozen, training, bundle, cache / "train-features",
                                           Path(scratch.name), features, captions)
         park_vision(frozen, keep_vision=True)
         lengths = describe_workload(frozen, features, captions, execution)
@@ -228,8 +254,12 @@ def train(bundle, snapshot, checkpoint_directory, total, code_revision=None):
         features, captions, lengths, frozen, execution = load_workload(
             bundle, snapshot, "linear-only", expected_events=102 if test else 23, keep_vision=bool(test)
         )
+    boundaries = None
+    if joint:
+        from segmentation import ACTIONS, BoundaryTraining
+        boundaries = BoundaryTraining(training, features)
     initializer = bundle / "internvideo2-32.safetensors"
-    net, optimizer = new_trainable_model(initializer, LEARNING_RATE)
+    net, optimizer = new_trainable_model(initializer, LEARNING_RATE, segmentation=joint)
     batches = full_batches(list(features), total)
     exposure = Counter(event for batch in batches for event in batch)
     plan = {
@@ -241,6 +271,11 @@ def train(bundle, snapshot, checkpoint_directory, total, code_revision=None):
         "event_exposures": dict(exposure), "max_new_tokens": 256, "eval_interval": EVAL_INTERVAL,
         "internvideo2_sha256": digest(initializer),
     }
+    if joint:
+        plan["segmentation"] = dict(width=2560, layers=2, heads=8, head_dim=64, ffn_width=2560,
+                                    actions=list(ACTIONS), decision_hz=1, threshold=0.5,
+                                    train_cuts=boundaries.positives, train_continues=boundaries.negatives,
+                                    cut_weight=boundaries.cut_weight, loss_weight=1.)
     if test:
         test_keys = {row["event"] for row in test}
         test_videos = {key.split("/")[0] for key in test_keys}
@@ -270,10 +305,10 @@ def train(bundle, snapshot, checkpoint_directory, total, code_revision=None):
                 yield "checkpoint", checkpoint_record(path)
         else:
             yield "status", {"phase": "preflight", "step": 0, "total": total}
-            yield "preflight", preflight(net, optimizer, frozen, batches, features, captions, lengths)
+            yield "preflight", preflight(net, optimizer, frozen, batches, features, captions, lengths, boundaries)
             del net, optimizer
             torch.cuda.empty_cache()
-            net, optimizer = new_trainable_model(initializer, LEARNING_RATE)
+            net, optimizer = new_trainable_model(initializer, LEARNING_RATE, segmentation=joint)
     else:
         yield "status", {"phase": "evaluating", "step": 0, "total": total}
         yield "evaluation", evaluate(net, frozen, features, captions, lengths, 0, generate=True)
@@ -289,13 +324,17 @@ def train(bundle, snapshot, checkpoint_directory, total, code_revision=None):
             begin = time.monotonic()
             for step in range(start+1, end+1):
                 packed = pack_update(batches[step-1], BATCH_SIZE, lengths, features)
-                value = update(net, optimizer, frozen, captions, packed).item()
+                losses = update(net, optimizer, frozen, captions, packed, boundaries=boundaries)
+                value = (losses[0] if joint else losses).item()
                 if not float("-inf") < value < float("inf"):
                     raise FloatingPointError(f"Nonfinite training loss at {step}")
                 seconds = compute_seconds + time.monotonic() - begin
                 metric = dict(step=step, total=total, caption_ce=value, lr=LEARNING_RATE,
                               events=EFFECTIVE_BATCH, compute_seconds=seconds,
                               training_eta_seconds=seconds / (step-offset) * (total-step))
+                if joint:
+                    metric["cut_ce"] = losses[1].item()
+                    metric["loss"] = value + metric["cut_ce"]
                 if step == 1 or step % 10 == 0:
                     print(json.dumps({"training": metric}, allow_nan=False), flush=True)
                 yield "metric", metric
@@ -321,14 +360,14 @@ def train(bundle, snapshot, checkpoint_directory, total, code_revision=None):
             save_progress(checkpoint_directory, net, optimizer, end, plan)
             yield "progress_checkpoint", {"step": end, "total": total}
     if test:
-        del optimizer, features, packed
+        del optimizer, boundaries, features, packed
         net.zero_grad(set_to_none=True)
         torch.cuda.empty_cache()
         if validation:
             scratch.cleanup()
             yield "status", {"phase": "validation", "step": total, "total": total}
-            yield "validation", evaluate_test(net, frozen, bundle, validation, total, split="validation")
+            yield "validation", evaluate_test(net, frozen, bundle, validation, total, split="validation", feature_root=feature_root)
         yield "status", {"phase": "testing", "step": total, "total": total}
-        yield "test", evaluate_test(net, frozen, bundle, test, total)
+        yield "test", evaluate_test(net, frozen, bundle, test, total, feature_root=feature_root)
     yield "status", {"phase": "complete", "step": total, "total": total,
                      "compute_seconds": compute_seconds}

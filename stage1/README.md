@@ -132,3 +132,13 @@ with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
 - `--cached-lm mps` 从同一检查点继续训练。冻结的 BF16 语言模型常驻 MPS，在反向传播时逐层重算激活。训练期间只读视觉缓存，测试阶段重新加载视觉塔。使用 `--cached-lm cpu` 可恢复到 CPU 语言模型并继续读取缓存。
 
 plan.json 保留首次运行的配置。device_history.jsonl 记录续训时的设备配置，metrics.jsonl 记录每次更新的实际设备、微批耗时和内存采样。比较相同 update 的 events 和 microbatches 是否一致，再计算速度比。耗时含优化器更新，不含加载模型和保存检查点。
+
+### Observe100 联合训练：在线事件切分和 Q-Former
+
+在现有 Modal 入口使用 `--observe100 --segmentation --code-revision HEAD` 选择联合训练。在没有传入 `--verified-free` 时，入口在创建 Modal 作业前退出。带 LayerNorm 的 Q-Former 仍按原计划从 InternVideo2 初始化，冻结 ViT 和语言模型。80/10/10 沿用原始划分，BS8 × GA4，EBS 32，三遍共 72 次完整更新。checkpoint 同时保存切分头、Q-Former、caption projector 和优化器。
+
+每收到一组已编码的帧对，就对该一秒区间做一次决定。标为 `t` 的缓存含该秒的两个采样帧，因此决策只在帧对就绪后发布，预测边界归到该组的起点。三组输入分别为上个切点以来截至上一秒的逐 patch 均值、上一秒和当前秒。每组保留原始 H×W×2560。宽屏共有 198 个视觉 tokens，另加一个读出位置。两层 Pre-LN Transformer 各用 8×64 维注意力、2560 维残差及一个 2560→2560 的 GELU 线性层。组类型和二维位置共同区分 patch。动作词表是切分头自己的 `<CONTINUE>` 和 `<CUT>`。
+
+同一次优化器更新累积两项梯度：32 个 GT event 的平均 caption NTP，以及这些 event 中全部有效秒的加权动作交叉熵。两项权重均为 1，动作损失按本次更新的样本权重和归一化。CUT 权重取训练集 CONTINUE/CUT 数量比。首秒初始化、流末尾收尾均不产生训练标签。打乱 caption batch 时，GT 边界的正例仍从上一段缓存读取均值和末帧。验证与测试从每个视频的第一秒在线回放，以模型自己的 CUT 重置均值并封存旧段，固定阈值 0.5。输出每个预测段的起止秒、内部切点数及 0、1、2 秒容差的一对一边界 F1。原有 caption NTP 与 test 自由生成使用 GT 段。推理 API `segmentation.stream_events` 在预测切点和视频末尾返回对应的 Q-Former learnables。
+
+联合训练把冻结 ViT 的缓存保存在独立的 Modal Volume，以视觉配置、标签文件和划分文件的摘要标识。新作业先读取该 Volume，缺项优先导入本地 Observe10 的兼容缓存，其余按需计算。每次作业独立保存优化器与 checkpoint。续跑沿用原运行目录中的 `joint-cache.json`。输入网格由实际视频纵横比决定。

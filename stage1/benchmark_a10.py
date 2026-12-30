@@ -92,29 +92,36 @@ def pack_update(batch, batch_size, lengths, features):
     ]
 
 
-def new_trainable_model(initializer, lr):
+def new_trainable_model(initializer, lr, *, segmentation=False):
     torch.manual_seed(TRAIN["seed"])
     net = Stage1("A", BLOCK, temporal_pe=False, visual_layernorm=True, dropout=0.0)
     net.encoder.init_internvideo2(initializer)
+    if segmentation:
+        from segmentation import SegmentationHead
+        net.segmentation = SegmentationHead()
     net.cuda().train()
     return net, make_optimizer(net, lr, fused=True)
 
 
-def update(net, optimizer, frozen, captions, microbatches):
+def update(net, optimizer, frozen, captions, microbatches, *, boundaries=None):
     optimizer.zero_grad(set_to_none=True)
     device = next(net.parameters()).device
     losses = []
     for batch in microbatches:
         ids, visual = zip(*batch, strict=True)
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
             prefixes = net.caption(net.encoder.batch([event.to(device) for event in visual]))
             per_event = frozen.batch_caption_loss(prefixes, [captions[k] for k in ids])
             value = per_event.sum() / EFFECTIVE_BATCH
         value.backward()
         losses.append(value.detach())
+    caption_ce = torch.stack(losses).sum()
+    if boundaries is not None:
+        keys = [key for batch in microbatches for key, _ in batch]
+        cut_ce = boundaries.backward(net.segmentation, keys)
     gradient_norm(net)
     optimizer.step()
-    return torch.stack(losses).sum()
+    return caption_ce if boundaries is None else (caption_ce, cut_ce)
 
 
 def measure(batch_size, fit_batches, features, captions, lengths, frozen, initializer):

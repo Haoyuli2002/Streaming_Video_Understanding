@@ -20,13 +20,17 @@ OBSERVE100_EFFECTIVE_BATCH = 32
 EXTRA_SOURCES = ("a10_overfit.py", "generation.py")
 
 
-def remote(volume):
+def remote(volume, feature_volume=None):
     def fit(stage_path, bundle, snapshot, total, code_revision):
         import sys
 
         sys.path.insert(0, stage_path)
         from a10_overfit import train
-        for kind, payload in train(bundle, snapshot, CHECKPOINT_DIRECTORY, total, code_revision):
+        feature_root = "/vision-cache" if feature_volume is not None else None
+        for kind, payload in train(bundle, snapshot, CHECKPOINT_DIRECTORY, total, code_revision,
+                                   feature_root=feature_root):
+            if feature_volume is not None and kind in ("feature_checkpoint", "validation", "test"):
+                feature_volume.commit()
             if kind in ("checkpoint", "progress_checkpoint", "feature_checkpoint"):
                 volume.commit()
             yield kind, payload
@@ -109,11 +113,36 @@ def prepare_observe100(run):
     return bundle
 
 
-def verify_code_revision(reference, *, resume=False):
+def attach_vision_cache(bundle):
+    """Seed missing entries from the compatible on-disk Observe10 cache, using hardlinks."""
+    data = ROOT.parent / "datasets" / "OneStreamer" / "observe100"
+    vision = json.loads((ROOT / "config.json").read_text())["vision"]
+    identity = {"vision": vision, "labels_sha256": hashlib.sha256((data / "events.jsonl.gz").read_bytes()).hexdigest(),
+                "split_sha256": hashlib.sha256((data / "split.csv").read_bytes()).hexdigest()}
+    volume_key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+    linked = 0
+    if (OBSERVE10 / "train_features").is_dir():
+        plan = json.loads((OBSERVE10 / "plan.json").read_text())
+        if any(plan.get(k) != value for k, value in identity.items()):
+            raise ValueError("Existing Observe10 cache belongs to another vision configuration or split")
+        dest = bundle / "cached"
+        dest.mkdir()
+        for row in json.loads((bundle / "events.json").read_text()):
+            name = row["event"].replace("/", "_") + ".pt"
+            cached = OBSERVE10 / "train_features" / name
+            if cached.is_file():
+                (dest / name).hardlink_to(cached)
+                linked += 1
+    return dict(feature_volume=f"haoyu-observe100-vision-{volume_key}", linked_train_events=linked)
+
+
+def verify_code_revision(reference, *, resume=False, segmentation=False):
     revision = subprocess.check_output(["git", "rev-parse", "--verify", f"{reference}^{{commit}}"],
                                        cwd=ROOT, text=True).strip()
     paths = ["config.json", *(f"stage1/{name}" for name in (*WORKLOAD_SOURCES, *EXTRA_SOURCES)),
              "stage1/modal_a10_short.py"]
+    if segmentation:
+        paths.append("stage1/segmentation.py")
     if not resume:
         paths.append("stage1/modal_a10_overfit.py")
     for path in paths:
@@ -219,9 +248,12 @@ def main():
     dataset = parser.add_mutually_exclusive_group()
     dataset.add_argument("--observe10", action="store_true", help="Use the previous Observe10 train and test subset")
     dataset.add_argument("--observe100", action="store_true", help="Use all 80/10/10 videos for a three-epoch run")
+    parser.add_argument("--segmentation", action="store_true", help="Joint Observe100 caption and per-second CUT training")
     parser.add_argument("--code-revision", help="Git commit matching uploaded source and configuration")
     parser.add_argument("--resume-run", type=Path, help="Reuse a stopped Observe100 run and checkpoint volume")
     args = parser.parse_args()
+    if args.segmentation and not args.observe100:
+        parser.error("--segmentation requires --observe100")
     if not args.verified_free:
         print("No GPU call requested.")
         return
@@ -241,34 +273,49 @@ def main():
         raise RuntimeError("Wrong workspace, existing charge, or insufficient free credit")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%SZ")
     name = "observe100" if args.observe100 else ("observe10" if args.observe10 else "overfit")
+    joint_cache = None
     if args.resume_run:
         destination = args.resume_run.resolve()
         volume_name, last = previous_observe100_run(destination)
         if last.get("modal_app") in {app.app_id for app in modal.Environment.from_name(ENVIRONMENT).apps.list()}:
             raise RuntimeError("Observe100 already has a live Modal app")
         previous = json.loads((destination / "source-revision.json").read_text())["code_revision"]
-        revision = verify_code_revision(previous, resume=True)
+        cache_path = destination / "joint-cache.json"
+        joint_cache = json.loads(cache_path.read_text()) if cache_path.exists() else None
+        if args.segmentation and joint_cache is None:
+            parser.error("Cannot add segmentation to an existing caption-only checkpoint")
+        revision = verify_code_revision(previous, resume=True, segmentation=joint_cache is not None)
         bundle = destination / "bundle"
         first_attempt = last.get("attempt", 0) + 1
     else:
-        revision = verify_code_revision(args.code_revision) if args.code_revision else None
+        revision = verify_code_revision(args.code_revision, segmentation=args.segmentation) if args.code_revision else None
         destination = ROOT / "runs" / f"modal-a10-{name}-ln-{stamp}"
         bundle_builder = {"observe100": prepare_observe100, "observe10": prepare_observe10, "overfit": prepare}
         bundle = bundle_builder[name](destination)
+        if args.segmentation:
+            joint_cache = attach_vision_cache(bundle)
+            write_json(destination / "joint-cache.json", joint_cache)
         volume_name = f"haoyu-stage1-a10-{name}-{stamp}"
         if revision:
             write_json(destination / "source-revision.json", {"code_revision": revision})
         write_json(destination / "storage.json", {"volume": volume_name, "environment": ENVIRONMENT})
         first_attempt = 1
     print(f"Run directory: {destination}", flush=True)
-    image = workload_image(bundle, EXTRA_SOURCES)
+    extra = EXTRA_SOURCES + (("segmentation.py",) if joint_cache else ())
+    image = workload_image(bundle, extra)
     app = modal.App(f"haoyu-stage1-a10-{name}-ln")
     volume = modal.Volume.from_name(volume_name, create_if_missing=not args.resume_run, environment_name=ENVIRONMENT)
+    mounts = {CHECKPOINT_DIRECTORY: volume}
+    feature_volume = None
+    if joint_cache:
+        feature_volume = modal.Volume.from_name(joint_cache["feature_volume"], create_if_missing=True,
+                                                environment_name=ENVIRONMENT)
+        mounts["/vision-cache"] = feature_volume
     fit = app.function(image=image, gpu="A10", cpu=4, memory=16384,
                        timeout=10800 if name != "overfit" else 3600, startup_timeout=180, min_containers=0,
                        max_containers=1, single_use_containers=True, block_network=True,
-                       volumes={CHECKPOINT_DIRECTORY: volume}, include_source=False, serialized=True,
-                       is_generator=True)(remote(volume))
+                       volumes=mounts, include_source=False, serialized=True,
+                       is_generator=True)(remote(volume, feature_volume))
     with modal.enable_output(), app.run(environment_name=ENVIRONMENT, detach=args.observe100):
         print(f"A10 training app: {app.app_id}", flush=True)
         attempts = 8 if name != "overfit" else 1

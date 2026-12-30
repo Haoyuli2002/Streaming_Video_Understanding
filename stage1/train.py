@@ -275,6 +275,9 @@ def main(a):
     torch.manual_seed(seed)
     net = Stage1(a.arm, a.block, **encoder_options)
     if a.checkpoint:
+        if "segmentation" in previous:
+            from segmentation import SegmentationHead
+            net.segmentation = SegmentationHead()
         keys = ("internvideo2_sha256", "blip_sha256", "initialization_sha256")
         key = next((name for name in keys if name in previous), None)
         if key is None:
