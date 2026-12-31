@@ -573,6 +573,50 @@ class Checks(unittest.TestCase):
             with self.assertRaises(KeyError):
                 new.init_blip(path)
 
+    def test_source_resolution_and_expanded_queries(self):
+        import numpy as np
+        from backbone import pad_frame_to_grid
+        from compressor import encoder_checkpoint_options
+        from safetensors.torch import save_file
+
+        for h, w in [(540, 960), (960, 540), (540, 720), (536, 960), (540, 924)]:
+            frame = np.ones((h, w, 3), np.uint8)
+            padded = pad_frame_to_grid(frame)
+            self.assertEqual(padded.shape, ((h+31)//32*32, (w+31)//32*32, 3))
+            y, x = (-h % 32)//2, (-w % 32)//2
+            np.testing.assert_array_equal(padded[y:y+h, x:x+w], frame)
+            self.assertEqual(int(padded.sum()), frame.size)
+        enc = Compressor(**SMALL)
+        weights = {v.replace("Qformer.", "qformer."): enc.state_dict()[k].bfloat16()
+                   for k, v in enc.lavis_mapping().items()}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "iv2.safetensors"
+            save_file(weights, path)
+            banks = []
+            heads = []
+            for n in (32, 64, 128):
+                torch.manual_seed(42)
+                net = Stage1("A", num_queries=n, **SMALL)
+                net.encoder.init_internvideo2(path)
+                banks.append(net.encoder.queries.detach().clone())
+                heads.append(net.caption.weight.detach())
+                self.assertEqual(len(torch.unique(banks[-1], dim=0)), n)
+                out = net.encoder.batch([torch.randn(i, 2, 2, 12) for i in (2, 5)])
+                self.assertEqual(out.shape, (2, n, 16))
+                net.caption(out).square().sum().backward()
+                self.assertTrue((net.encoder.queries.grad.norm(dim=-1) > 0).all())
+                ckpt = dict(model=net.state_dict(), plan={"memory":{"num_queries": n}})
+                options = encoder_checkpoint_options(ckpt)
+                self.assertEqual(options["num_queries"], n)
+                Stage1("A", **options, **SMALL).load_state_dict(ckpt["model"], strict=True)
+                ckpt["plan"]["memory"]["num_queries"] = n+1
+                with self.assertRaises(ValueError):
+                    encoder_checkpoint_options(ckpt)
+            self.assertTrue(torch.equal(banks[0], weights["query_tokens"].float()))
+            self.assertTrue(torch.equal(banks[0], banks[1][:32]))
+            self.assertTrue(torch.equal(banks[1], banks[2][:64]))
+            self.assertTrue(all(torch.equal(t, heads[0]) for t in heads))
+
     def test_internvideo2_query_only(self):
         from safetensors.torch import save_file
 

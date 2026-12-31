@@ -92,9 +92,10 @@ def pack_update(batch, batch_size, lengths, features):
     ]
 
 
-def new_trainable_model(initializer, lr, *, segmentation=False):
+def new_trainable_model(initializer, lr, *, segmentation=False, num_queries=32):
     torch.manual_seed(TRAIN["seed"])
-    net = Stage1("A", BLOCK, temporal_pe=False, visual_layernorm=True, dropout=0.0)
+    net = Stage1("A", BLOCK, temporal_pe=False, visual_layernorm=True, dropout=0.0,
+                 num_queries=num_queries)
     net.encoder.init_internvideo2(initializer)
     if segmentation:
         from segmentation import SegmentationHead
@@ -191,8 +192,8 @@ def park_vision(frozen, keep_vision):
     torch.cuda.empty_cache()
 
 
-def describe_workload(frozen, features, captions, report):
-    prompt_tokens = len(frozen.before) + len(frozen.after) + 32
+def describe_workload(frozen, features, captions, report, *, num_queries=32):
+    prompt_tokens = len(frozen.before) + len(frozen.after) + num_queries
     lengths = {k: prompt_tokens + len(frozen.ids(caption)) for k, caption in captions.items()}
     feature_bytes = sum(x.numel() * x.element_size() for x in features.values())
     report.update(unique_events=len(features), cache_mib=feature_bytes / 2**20,

@@ -20,6 +20,15 @@ from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoP
 from observe import frames
 
 
+def pad_frame_to_grid(image, grid=32):
+    """Keep all source pixels and center them on the Qwen patch grid."""
+    h, w = image.shape[:2]
+    dh, dw = -h % grid, -w % grid
+    if dh == dw == 0:
+        return image
+    return np.pad(image, ((dh // 2, dh - dh // 2), (dw // 2, dw - dw // 2), (0, 0)))
+
+
 def resized_wh(width, height, target_wh):
     """Keep the original aspect ratio up to rounding on Qwen's merged patch grid."""
     scale = min(1., math.sqrt(math.prod(target_wh) / (width * height)))
@@ -147,6 +156,9 @@ class FrozenQwen(nn.Module):
             # One two-frame video per second keeps spatial resizing independent of batch length.
             cfg = vision_cfg or json.loads((Path(__file__).resolve().parents[1] / "config.json").read_text())["vision"]
             self.target_wh = cfg.get("target_wh")
+            self.pad_to_grid = cfg.get("pad_to_grid", False)
+            if self.target_wh and self.pad_to_grid:
+                raise ValueError("Select source-size padding or resizing, not both")
             if self.vision.config.temporal_patch_size != 2 or cfg["fps"] != 2:
                 raise ValueError("Paired encoding expects temporal_patch_size=2 at 2 FPS")
             self.processor = Qwen3VLVideoProcessor(
@@ -189,7 +201,10 @@ class FrozenQwen(nn.Module):
         grid = None
         while images := list(islice(stream, frame_batch * fps)):
             if self.paired:
-                if getattr(self, "target_wh", None):
+                source_size = getattr(self, "pad_to_grid", False)
+                if source_size:
+                    images = [pad_frame_to_grid(image) for image in images]
+                elif getattr(self, "target_wh", None):
                     h, w = images[0].shape[:2]
                     size = resized_wh(w, h, self.target_wh)
                     if size != (w, h):
@@ -203,8 +218,11 @@ class FrozenQwen(nn.Module):
                 batch = self.processor(
                     videos=pairs, return_tensors="pt", input_data_format="channels_last",
                     do_sample_frames=False,
+                    **({"do_resize": False} if source_size else {}),
                 )
                 pixels, thw = batch.pixel_values_videos, batch.video_grid_thw
+                if source_size and tuple(thw[0, 1:].tolist()) != tuple(d // 16 for d in images[0].shape[:2]):
+                    raise ValueError("Video processor changed source-size grid")
             else:
                 batch = self.processor(
                     images=images, return_tensors="pt", input_data_format="channels_last"

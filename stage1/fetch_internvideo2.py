@@ -36,13 +36,16 @@ def read_range(url, start, end):
             time.sleep(2**attempt)
 
 
-def extract(path):
+def extract(path, *, include_extra=False):
     if path.exists():
         raise FileExistsError(path)
     with torch.device("meta"):
         model = Compressor()
     expected = model.state_dict()
     wanted = {s.replace("Qformer.", "qformer."): k for k, s in model.lavis_mapping().items()}
+    if include_extra:
+        wanted["extra_query_tokens"] = "extra"
+        expected["extra"] = torch.empty(1, 64, 768, device="meta")
     output = {}
     ranges = []
     for i in range(1, 5):
@@ -96,4 +99,6 @@ def extract(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    extract(parser.parse_args().output)
+    parser.add_argument("--include-extra", action="store_true", help="Include the native 64 extra queries for Q96")
+    args = parser.parse_args()
+    extract(args.output, include_extra=args.include_extra)

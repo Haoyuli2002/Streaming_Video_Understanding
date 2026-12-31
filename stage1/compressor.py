@@ -77,10 +77,29 @@ class Layer(nn.Module):
         return self.norm(x + self.dropout(self.down(F.gelu(self.up(x)))))
 
 
+def expand_queries(base, count, *, seed=42, relative_noise=0.01):
+    """Keep the original bank and break symmetry in subsequent copies.
+
+    Draw one bank at a time with a private generator. The 64-query run and
+    the first 64 rows of the 128-query run therefore start identically.
+    """
+    if base.ndim != 2 or count < len(base) or count % len(base):
+        raise ValueError("Expected a positive multiple of the base query count")
+    if count == len(base):
+        return base
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    std = base.float().std(dim=-1, keepdim=True, unbiased=False)
+    banks = [base]
+    for _ in range(1, count // len(base)):
+        noise = torch.randn(base.shape, generator=generator, device="cpu").to(base.device)
+        banks.append((base.float() + relative_noise * std * noise).to(base.dtype))
+    return torch.cat(banks)
+
+
 class Compressor(nn.Module):
     def __init__(
         self, *, visual=2560, context=1408, width=768, heads=12, depth=12, dropout=0.1, block=4096,
-        project_time=False, temporal_pe=True, visual_layernorm=False,
+        project_time=False, temporal_pe=True, visual_layernorm=False, num_queries=32,
     ):
         super().__init__()
         self.block = block
@@ -88,13 +107,19 @@ class Compressor(nn.Module):
         self.adapter = nn.Linear(visual, context)
         self.vision_layernorm = nn.LayerNorm(context, eps=1e-12) if visual_layernorm else nn.Identity()
         self.time = nn.Linear(context, context, bias=False) if project_time else nn.Identity()
-        self.queries = nn.Parameter(torch.empty(32, width))
+        if num_queries not in (32, 64, 96, 128):
+            raise ValueError("Expected 32, 64, 96 or 128 learnable queries")
+        self.queries = nn.Parameter(torch.empty(num_queries, width))
         self.norm = nn.LayerNorm(width, eps=1e-12)
         self.dropout = nn.Dropout(dropout)
         self.layers = nn.ModuleList(
             Layer(width, context, heads, i % 2 == 0, dropout) for i in range(depth)
         )
-        nn.init.normal_(self.queries, std=0.02)
+        # Preserve the RNG stream for the caption projector across query counts.
+        with torch.no_grad():
+            base = nn.init.normal_(self.queries[:32], std=0.02)
+            if num_queries > 32:
+                self.queries.copy_(expand_queries(base, num_queries))
 
     def lavis_mapping(self):
         names = {"queries": "query_tokens"}
@@ -128,10 +153,16 @@ class Compressor(nn.Module):
 
     @torch.no_grad()
     def init_internvideo2(self, path):
-        """Load the 32 main queries; omit extra queries, text FFNs and embeddings."""
+        """Use both native banks for Q96. Preserve the earlier Q32/64/128 ablation."""
         from safetensors.torch import load_file
 
         weights = load_file(path, device="cpu")
+        if len(self.queries) == 96:
+            main, extra = weights["query_tokens"], weights.get("extra_query_tokens")
+            width = self.queries.shape[1]
+            if main.shape != (1, 32, width) or extra is None or extra.shape != (1, 64, width):
+                raise ValueError("Q96 requires InternVideo2 query_tokens and extra_query_tokens (32+64)")
+            weights["query_tokens"] = torch.cat((main, extra), dim=1)
         self._load_query_branch({
             key: weights[key.replace("Qformer.", "qformer.")] for key in self.lavis_mapping().values()
         })
@@ -146,6 +177,8 @@ class Compressor(nn.Module):
             w = state[source]
             if name == "queries" and w.ndim == 3:
                 w = w.squeeze(0)
+            if name == "queries" and w.shape == (32, self.queries.shape[1]):
+                w = expand_queries(w.float(), len(self.queries))
             if w.shape != params[name].shape:
                 raise ValueError(f"Bad shape for {source}: {w.shape}")
             if not torch.isfinite(w).all():
@@ -182,7 +215,7 @@ class Compressor(nn.Module):
         return x
 
     def forward(self, frames):
-        """One unpadded event [T,H,W,2560] -> [32,768], before caption projection."""
+        """One unpadded event [T,H,W,2560] -> [num_queries,768] before projection."""
         visual = self.prepare_visual(frames)
         x = self.dropout(self.norm(self.queries))
         for layer in self.layers:
@@ -251,9 +284,13 @@ def encoder_checkpoint_options(checkpoint):
     weights = checkpoint["model"]
     plan = checkpoint.get("plan", {})
     norm = "encoder.vision_layernorm.weight" in weights
+    num_queries = weights["encoder.queries"].shape[0]
+    if plan.get("memory", {}).get("num_queries", num_queries) != num_queries:
+        raise ValueError("Checkpoint query count disagrees with the stored query bank")
     if "visual_layernorm" in plan and plan["visual_layernorm"] != norm:
         raise ValueError("Vision LayerNorm setting does not match checkpoint tensors")
     return dict(
+        num_queries=num_queries,
         project_time="encoder.time.weight" in weights,
         temporal_pe=plan.get("memory", {}).get("positions") != "none",
         visual_layernorm=norm,
