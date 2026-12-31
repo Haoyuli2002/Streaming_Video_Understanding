@@ -43,6 +43,9 @@ class SegmentationHead(nn.Module):
         self.blocks = nn.Sequential(*(DecisionBlock(width, heads, head_dim) for _ in range(2)))
         self.output = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, len(ACTIONS)))
 
+    def inputs(self, mean, previous, current):
+        return mean, previous, current
+
     def forward(self, mean, previous, current):
         """B x H x W x D for each input. All three groups have already arrived."""
         batch, h, w, width = current.shape
@@ -51,8 +54,8 @@ class SegmentationHead(nn.Module):
         spatial = torch.cat((y[:, None].expand(-1, w, -1), x.expand(h, -1, -1)), dim=-1)
         dtype = (torch.get_autocast_dtype(current.device.type) if torch.is_autocast_enabled(current.device.type)
                  else self.types.dtype)
-        groups = torch.stack((mean, previous, current), dim=1).to(dtype)
-        groups = groups + spatial.to(groups.dtype) + self.types.to(groups.dtype)[:, None, None, :]
+        groups = torch.stack(self.inputs(mean, previous, current), dim=1).to(dtype)
+        groups = groups + spatial.to(groups.dtype) * getattr(self, "spatial_scale", 1.) + self.types.to(groups.dtype)[:, None, None, :]
         tokens = torch.cat((groups.reshape(batch, 3*h*w, width), self.decide.to(groups.dtype).expand(batch, -1, -1)), dim=1)
         return self.output(self.blocks(tokens)[:, -1])
 
