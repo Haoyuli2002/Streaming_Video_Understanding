@@ -339,6 +339,12 @@ class Checks(unittest.TestCase):
         torch.testing.assert_close(batch, separate)
         torch.testing.assert_close(torch.autograd.grad(batch.mean(),x)[0],
                                    torch.autograd.grad(separate.mean(),x)[0])
+        ragged = [row[:n] for row, n in zip(x, [2, 32, 7, 16])]
+        separate = torch.stack([q.caption_loss(z, t) for z, t in zip(ragged, texts)])
+        batch = q.batch_caption_loss(ragged, texts)
+        torch.testing.assert_close(batch, separate)
+        torch.testing.assert_close(torch.autograd.grad(batch.mean(), x)[0],
+                                   torch.autograd.grad(separate.mean(), x)[0])
 
     @unittest.skipUnless(torch.backends.mps.is_available(), "MPS required")
     def test_caption_cross_device_batch(self):

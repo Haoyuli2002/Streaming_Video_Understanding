@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+import gc
 import json
 import math
 from pathlib import Path
@@ -9,7 +10,7 @@ import time
 
 import torch
 
-from full_events import event_batches
+from full_events import event_batches, microbatches
 from generation import generate_captions
 from observe import Observe
 from observe_early_stop import TrainPatience
@@ -21,6 +22,8 @@ VISION = dict(
     CONFIG["vision"], target_wh=None, pad_to_grid=True, input_mode="source frame pairs, pad only"
 )
 INPUTS = ("events.json", "test-events.json", "sources.json")
+EVENT_BATCH = 12
+LM_BUDGET = 4096
 
 
 def arguments(argv=None):
@@ -39,7 +42,11 @@ def arguments(argv=None):
     init.add_argument("--checkpoint", type=Path)
     parser.add_argument("--window-seconds", "-k", "--k", type=int, default=2)
     parser.add_argument("--queries", type=int, choices=[32, 64, 96, 128], default=32)
-    parser.add_argument("--window-batch", type=int, default=8, help="Parallel windows in one event")
+    parser.add_argument("--window-batch", type=int, default=16, help="Parallel windows of matching shape")
+    parser.add_argument("--event-batch", type=int, default=EVENT_BATCH, help="Maximum events per LM call")
+    parser.add_argument(
+        "--max-lm-tokens", type=int, default=LM_BUDGET, help="Padded LM budget, except singletons"
+    )
     parser.add_argument("--block", type=int, default=2048)
     parser.add_argument("--temporal-pe", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--visual-weight", type=float, default=1.0)
@@ -57,6 +64,8 @@ def arguments(argv=None):
         min(
             a.window_seconds,
             a.window_batch,
+            a.event_batch,
+            a.max_lm_tokens,
             a.block,
             a.epochs,
             a.ebs,
@@ -170,6 +179,8 @@ def train_plan(a, rows, inputs, init_sha):
         device=a.device,
         window_seconds=a.window_seconds,
         window_batch=a.window_batch,
+        event_batch=a.event_batch,
+        max_lm_tokens=a.max_lm_tokens,
         block=a.block,
         visual_weight=a.visual_weight,
         visual_layernorm=True,
@@ -216,28 +227,82 @@ def train_plan(a, rows, inputs, init_sha):
     )
 
 
-def train_step(model, optimizer, frozen, rows, features):
-    """Each Observe gets one vote, regardless of caption length, tail size or window count."""
-    optimizer.zero_grad(set_to_none=True)
-    totals = []
+def plan_microbatches(model, frozen, rows, event_batch, max_lm_tokens):
+    """Budget the assembled prompt, real visual prefix and caption (EOS is a target)."""
+    if not rows or min(event_batch, max_lm_tokens) < 1:
+        raise ValueError("Expected events and positive microbatch limits")
+    k = model.window_seconds
+    counts = [(r["end_s"] - r["start_s"] + k - 1) // k for r in rows]
+    prompt = len(frozen.before) + len(frozen.after)
+    lengths = [
+        prompt + n * len(model.encoder.queries) + len(frozen.ids(r["caption"]))
+        for n, r in zip(counts, rows, strict=True)
+    ]
+    # Use row positions so a repeated event at an epoch boundary still counts twice.
+    groups = list(
+        microbatches(
+            range(len(rows)), counts, lengths, cap=math.inf, text_cap=max_lm_tokens, bs=event_batch
+        )
+    )
+    return groups, lengths
+
+
+def _backward(model, frozen, items, features, window_batch, denominator):
     device = model.encoder.queries.device
-    for row in rows:
-        x = features(row)
-        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            losses = model(x, frozen, row["caption"])
-            objective = model.objective(losses)
-        if not torch.isfinite(objective):
-            raise FloatingPointError(row["event"])
-        (objective / len(rows)).backward()
-        totals.append(torch.stack([losses["caption"], losses["visual"], objective]).detach())
-        del x, losses, objective
+    events = [features(r) for r in items]
+    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        losses = model.batch_losses(
+            events, frozen, [r["caption"] for r in items], window_batch=window_batch
+        )
+        objective = model.objective(losses)
+    if not torch.isfinite(objective).all():
+        raise FloatingPointError([r["event"] for r in items])
+    (objective.sum() / denominator).backward()
+    return torch.stack([losses["caption"], losses["visual"], objective], dim=1).detach()
+
+
+def train_step(
+    model, optimizer, frozen, rows, features, *, event_batch=EVENT_BATCH, max_lm_tokens=LM_BUDGET
+):
+    """Accumulate the event mean across all microbatches. Only commit one update."""
+    groups, lengths = plan_microbatches(model, frozen, rows, event_batch, max_lm_tokens)
+    window_batch = model.window_batch
+    retries = 0
+    while True:
+        optimizer.zero_grad(set_to_none=True)
+        totals = []
+        try:
+            for i, group in enumerate(groups):
+                items = [rows[j] for j in group]
+                totals.append(_backward(model, frozen, items, features, window_batch, len(rows)))
+            break
+        except torch.cuda.OutOfMemoryError:
+            # A failed backward may already have written some gradients. Replay the
+            # whole step with smaller groups and no changes to Adam state or weights.
+            if len(group) > 1:
+                mid = len(group) // 2
+                groups[i : i + 1] = [group[:mid], group[mid:]]
+            elif window_batch > 1:
+                window_batch //= 2
+            else:
+                raise
+        retries += 1
+        optimizer.zero_grad(set_to_none=True)
+        totals.clear()
+        gc.collect()
+        torch.cuda.empty_cache()
     norm = float(gradient_norm(model))
     if not norm or any(p.grad is not None for p in frozen.parameters()):
         raise RuntimeError("Missing compression gradients or unfrozen Qwen")
     optimizer.step()
-    caption, visual, total = torch.stack(totals).float().mean(0).tolist()
+    caption, visual, total = torch.cat(totals).float().mean(0).tolist()
     return dict(
         events=len(rows),
+        micro_sizes=[len(group) for group in groups],
+        padded_lm_tokens=[len(group) * max(lengths[j] for j in group) for group in groups],
+        real_lm_tokens=sum(lengths),
+        effective_window_batch=window_batch,
+        oom_retries=retries,
         caption_ce=caption,
         visual_cosine_loss=visual if model.visual_weight else None,
         loss=total,
@@ -287,7 +352,15 @@ def run_train(a, train, inputs, frozen, features):
         store(a.run / "plan.json", plan)
     for step, keys in enumerate(batches[rule.step :], rule.step + 1):
         start = time.monotonic()
-        result = train_step(model, opt, frozen, [rows[k] for k in keys], features)
+        result = train_step(
+            model,
+            opt,
+            frozen,
+            [rows[k] for k in keys],
+            features,
+            event_batch=a.event_batch,
+            max_lm_tokens=a.max_lm_tokens,
+        )
         rule.observe(step, result["caption_ce"])
         epoch = min(step * a.ebs // len(rows), a.epochs)
         previous_epoch = (step - 1) * a.ebs // len(rows)

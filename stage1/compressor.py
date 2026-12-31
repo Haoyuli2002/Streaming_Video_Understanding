@@ -202,6 +202,21 @@ class Compressor(nn.Module):
         times = self.time(position(t, self.adapter.out_features))
         return (visual.view(len(t), -1, visual.size(-1)) + times[:, None]).flatten(0, 1)
 
+    def uniform_batch(self, frames):
+        """No padding or mask for matching [batch, seconds, H, W, channels] grids."""
+        visual = self.vision_layernorm(self.adapter(
+            frames if torch.is_autocast_enabled(frames.device.type) else frames.float()
+        ))
+        if self.temporal_pe:
+            t = torch.arange(frames.size(1), device=frames.device)
+            times = self.time(position(t, self.adapter.out_features))
+            visual = visual + times[None, :, None, None, :]
+        visual = visual.flatten(1, 3)
+        x = self.dropout(self.norm(self.queries).expand(len(frames), -1, -1))
+        for layer in self.layers:
+            x = layer(x, visual, self.block)
+        return x
+
     def batch(self, events):
         """One query bank per example. Mask padding, including fully padded trailing blocks."""
         visual_list = [self.prepare_visual(event) for event in events]
@@ -261,9 +276,9 @@ class VisualDecoder(nn.Module):
 
     def part(self, memory, index, target, h, w):
         pred = self.predict(memory, index, h, w)
-        return (1 - F.cosine_similarity(pred.float(), target.float(), dim=-1)).sum()
+        return (1 - F.cosine_similarity(pred.float(), target.float(), dim=-1)).sum(dim=-1)
 
-    def forward(self, z, frames, block):
+    def forward(self, z, frames, block, *, per_window=False):
         memory = self.memory(z)
         if frames.ndim not in (4, 5) or z.shape[:-2] != frames.shape[:-4]:
             raise ValueError("Expected one matching memory per visual grid")
@@ -276,7 +291,8 @@ class VisualDecoder(nn.Module):
                 losses.append(checkpoint(self.part, memory, idx, chunk, h, w, use_reentrant=False))
             else:
                 losses.append(self.part(memory, idx, chunk, h, w))
-        return torch.stack(losses).sum() / (target.numel() // target.size(-1))
+        means = torch.stack(losses).sum(dim=0) / target.size(-2)
+        return means if per_window else means.mean()
 
 
 class Stage1(nn.Module):

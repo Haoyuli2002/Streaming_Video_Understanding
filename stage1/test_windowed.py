@@ -25,6 +25,13 @@ class Frozen(nn.Module):
         super().__init__()
         self.proj = nn.Linear(12, 4).requires_grad_(False)
         self.calls = []
+        self.before, self.after = [1], [2, 3]
+
+    def ids(self, text):
+        return list(text)
+
+    def batch_caption_loss(self, prefixes, captions):
+        return torch.stack([self.caption_loss(p, t) for p, t in zip(prefixes, captions, strict=True)])
 
     def caption_loss(self, prefix, text):
         self.calls.append((prefix.detach().clone(), text))
@@ -148,6 +155,7 @@ class Windows(unittest.TestCase):
         grids = [torch.randn(n, 2, 2, 12) for n in (1, 4, 7)]
         opt = torch.optim.SGD(model.parameters(), lr=0.01)
         metrics = driver.train_step(model, opt, lm, rows, lambda r: grids[r["event"]])
+        self.assertEqual(metrics["micro_sizes"], [3])
         self.assertEqual([len(x) for x, t in lm.calls], [32, 64, 128])
         values = [ref.objective(ref(x, lm, r["caption"])) for x, r in zip(grids, rows)]
         objective = torch.stack(values).mean()
@@ -156,6 +164,72 @@ class Windows(unittest.TestCase):
         with torch.no_grad():
             for p, q in zip(model.parameters(), ref.parameters(), strict=True):
                 torch.testing.assert_close(p, q - 0.01 * q.grad, atol=2e-6, rtol=2e-5)
+
+    def test_parallel_matches_serial_mixed_grids_and_gradients(self):
+        model = WindowedStage1(**SMALL, window_seconds=2, window_batch=3, block=5, visual_weight=0.37)
+        ref = copy.deepcopy(model)
+        x = [
+            torch.randn(n, h, w, 12, requires_grad=True)
+            for n, h, w in [(5, 2, 2), (4, 1, 3), (3, 2, 2), (1, 1, 3)]
+        ]
+        texts = ["alpha", "b", "ccc", "four"]
+        lm, serial = Frozen(), Frozen()
+        serial.load_state_dict(lm.state_dict())
+        got = model.batch_losses(x, lm, texts)
+        expected = [ref(e, serial, t) for e, t in zip(x, texts, strict=True)]
+        for name, value in got.items():
+            torch.testing.assert_close(value, torch.stack([row[name] for row in expected]))
+        for (u, _), (v, _) in zip(lm.calls, serial.calls, strict=True):
+            torch.testing.assert_close(u, v)
+        model.objective(got).mean().backward()
+        torch.stack([ref.objective(r) for r in expected]).mean().backward()
+        for p, q in zip(model.parameters(), ref.parameters(), strict=True):
+            torch.testing.assert_close(p.grad, q.grad, rtol=3e-4, atol=5e-6)
+        self.assertTrue(all(e.grad is None for e in x))
+
+    def test_budget_and_oom_replay_do_not_double_count(self):
+        model = WindowedStage1(**SMALL, window_seconds=2, window_batch=4)
+        ref = copy.deepcopy(model)
+        lm = Frozen()
+        rows = [dict(event=i, start_s=0, end_s=n, caption="ok") for i, n in enumerate([1, 2, 3, 7])]
+        rows.append(rows[0])
+        groups, lengths = driver.plan_microbatches(model, lm, rows, 3, 120)
+        self.assertEqual(lengths, [37, 37, 69, 133, 37])
+        self.assertEqual(groups, [[0, 1, 4], [2], [3]])
+        grids = [torch.randn(n, 1, 2, 12) for n in (1, 2, 3, 7)]
+
+        def features(r):
+            return grids[r["event"]]
+
+        def run(net):
+            return driver.train_step(
+                net, torch.optim.SGD(net.parameters(), lr=0.01), lm, rows, features, event_batch=2
+            )
+
+        expected = run(ref)
+        real = driver._backward
+        failures = [2, 1]
+
+        def fail_after_backward(net, frozen, items, *args):
+            out = real(net, frozen, items, *args)
+            if (
+                failures
+                and items[0]["event"] == 0
+                and len(items) == failures[0]
+                and items[-1]["event"] != 1
+            ):
+                failures.pop(0)
+                raise torch.cuda.OutOfMemoryError("simulated partial backward")
+            return out
+
+        with patch.object(driver, "_backward", side_effect=fail_after_backward):
+            actual = run(model)
+        self.assertEqual(actual["micro_sizes"], [2, 1, 1, 1])
+        self.assertEqual(actual["oom_retries"], 2)
+        self.assertEqual(actual["effective_window_batch"], 2)
+        self.assertAlmostEqual(expected["loss"], actual["loss"], places=5)
+        for p, q in zip(model.parameters(), ref.parameters(), strict=True):
+            torch.testing.assert_close(p, q)
 
     def test_cached_driver_resume_and_evaluation(self):
         with tempfile.TemporaryDirectory() as tmp:

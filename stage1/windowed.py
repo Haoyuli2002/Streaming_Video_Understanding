@@ -1,5 +1,6 @@
 """Shared k-second Q-Former, local visual reconstruction and one caption per Observe."""
 
+from collections import defaultdict
 from itertools import islice
 import math
 
@@ -17,7 +18,7 @@ class WindowedStage1(Stage1):
         self,
         *,
         window_seconds=2,
-        window_batch=8,
+        window_batch=16,
         visual_weight=1.0,
         num_queries=32,
         block=2048,
@@ -99,6 +100,61 @@ class WindowedStage1(Stage1):
         z, visual = self.encode_event(frames, reconstruct=self.visual_weight > 0)
         caption = backbone.caption_loss(self.prefix(z), text)
         return {"caption": caption, "visual": visual if visual is not None else caption.new_zeros(())}
+
+    def _parallel_windows(self, windows):
+        # Checkpoint the original host views. The stack is temporary even on long events.
+        frames = torch.stack(windows).to(self.encoder.queries.device, non_blocking=True)
+        z = self.encoder.uniform_batch(frames)
+        if self.visual_weight:
+            loss = self.visual(z, frames, self.encoder.block, per_window=True)
+            return z, loss * frames.size(1)
+        return z, z.new_zeros(len(windows))
+
+    def batch_losses(self, events, backbone, captions, *, window_batch=None):
+        """One CE and one visual loss per event, including unequal grids and tails."""
+        limit = self.window_batch if window_batch is None else window_batch
+        if not events or len(events) != len(captions) or limit < 1:
+            raise ValueError("Expected paired events and captions with a positive window batch")
+        buckets = defaultdict(list)
+        counts, inverse = [], []
+        for frames in events:
+            if (
+                frames.ndim != 4
+                or not frames.numel()
+                or frames.size(-1) != self.encoder.adapter.in_features
+            ):
+                raise ValueError("Expected nonempty [seconds, height, width, channels]")
+            parts = frames.detach().split(self.window_seconds)
+            counts.append(len(parts))
+            for part in parts:
+                buckets[part.shape].append((len(inverse), part))
+                inverse.append(None)
+
+        # The batch axis isolates attention between windows. Restore chronological
+        # order before projection, then split into independent causal LM rows.
+        memories, weighted = [], []
+        offset = 0
+        for bucket in buckets.values():
+            for start in range(0, len(bucket), limit):
+                group = bucket[start : start + limit]
+                for idx, _ in group:
+                    inverse[idx] = offset
+                    offset += 1
+                windows = [part for _, part in group]
+                if torch.is_grad_enabled() and len(group) < len(inverse):
+                    z, recon = checkpoint(
+                        self._parallel_windows, windows, use_reentrant=False, preserve_rng_state=False
+                    )
+                else:
+                    z, recon = self._parallel_windows(windows)
+                memories.append(z)
+                weighted.append(recon)
+        order = torch.tensor(inverse, device=self.encoder.queries.device)
+        ordered = torch.cat(memories).index_select(0, order)
+        prefixes = self.caption(ordered.flatten(0, 1)).split([n * ordered.size(1) for n in counts])
+        losses = torch.cat(weighted).index_select(0, order).split(counts)
+        visual = torch.stack([x.sum() / len(e) for x, e in zip(losses, events, strict=True)])
+        return {"caption": backbone.batch_caption_loss(prefixes, captions), "visual": visual}
 
     def objective(self, losses):
         return losses["caption"] + self.visual_weight * losses["visual"]

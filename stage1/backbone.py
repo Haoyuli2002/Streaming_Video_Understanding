@@ -269,7 +269,11 @@ class FrozenQwen(nn.Module):
         targets, inputs = [], []
         # Transfer once before taking row views. Avoid a combined MPS to CPU
         # dtype conversion on tensors with a nonzero storage offset.
-        prefixes = prefixes.to(self.before.device).to(self.dtype)
+        if isinstance(prefixes, torch.Tensor):
+            prefixes = prefixes.to(self.before.device).to(self.dtype)
+        else:
+            # Each event has its own real prefix length. Pad only after the caption.
+            prefixes = [p.to(self.before.device).to(self.dtype) for p in prefixes]
         for prefix, caption in zip(prefixes, captions, strict=True):
             target = torch.cat([self.ids(caption), self.before.new_tensor([self.eos])])
             inputs.append(torch.cat([

@@ -21,9 +21,24 @@
 - 窗口内先做视觉适配和 LayerNorm，再加从 0 开始的秒级位置编码。可用 `--no-temporal-pe` 关闭。窗口之间按顺序拼接，使用语言模型自身的位置编码。
 - 视觉解码器只读取对应窗口的查询输出和局部时间、行、列坐标。目标是冻结视觉塔 merger 输出的 2560 维特征。每个有效位置计算 1 减余弦相似度，在整个事件的真实位置上取均值。上例的三个窗口权重为 2/5、2/5、1/5。
 - 一条事件只计算一次描述及 EOS 的 NTP，损失为 `caption_ce + visual_weight × visual_cosine_loss`，默认权重 1。两路梯度都更新 Q-Former。用 `--visual-weight 0` 关闭重建分支。评测生成只使用查询输出和固定提示。
-- 每个事件单独调用语言模型，每次更新默认对 32 个事件等权平均。跨轮拼批，最后不足 32 条时按实际事件数归一化。每次最多并行处理同一事件的 8 个等长窗口。
+- 每次更新先固定 32 个事件，仅在这 32 条内按语言模型输入长度排序。每个微批的损失先求和，再除以本次更新的事件总数，累积完才执行一次 AdamW。跨轮拼批，训练末尾不足 32 条时按实际条数归一化。学习率固定 2e-5，最多 10 轮，连续 100 步原始训练 caption CE 未创新低时早停。
+
+### 动态组批
+
+| 参数 | 默认值 | 含义 |
+|---|---:|---|
+| `--ebs` | 32 | 每次更新包含的事件数 |
+| `--event-batch` | 12 | 一次语言模型前向最多并行多少个事件 |
+| `--max-lm-tokens` | 4096 | 微批条数乘以最长输入长度的上限，包含提示、视觉前缀和描述。单条超限时独立处理，保留完整事件 |
+| `--window-batch` | 16 | 一次 Q-Former 和视觉解码器调用并行处理的同形状窗口数 |
+
+同一微批允许不同事件的同形状窗口一起编码，每个窗口独立计算注意力。按原顺序拼回每个事件的前缀，再把每条描述放在自己的真实前缀后。只在整条序列的末尾补齐，补齐位置不计入损失。反向传播按实际秒数给每条事件的窗口加权，再对不同事件等权平均。
+
+若前向或反向出现 CUDA 显存不足，先拆分出错的微批，单事件再减半窗口并行数。清空当前步梯度后重算同一批事件，优化器更新不会被重试。单事件、单窗口仍超显存时直接报错。日志中 `micro_sizes` 记录每次语言模型调用的事件数，`padded_lm_tokens` 和 `real_lm_tokens` 可用于核对填充开销，`oom_retries` 记录重算次数。
 
 按现有 450/50 清单和默认设置，4,286 条训练事件共 64,811 个窗口，474 条测试事件共 7,099 个窗口。平均每条训练事件向语言模型输入约 484 个视觉 token。最长 812 秒对应 406 个窗口、12,992 个视觉 token。
+
+单张 A10 的缓存特征短测复用了逐事件版的 128 条训练样本。排除预热和压力测试后，两批常规样本的平均耗时从 55.95 降到 41.01 秒/步，NVML 平均利用率从 71.5% 升到 93.6%。包含 812 秒事件的压力批次保留了完整前缀，峰值占用 20.88 / 22.49 GiB。结果仅覆盖 k=2、Q32 和本节的默认组批设置，计时不含远端特征下载、检查点写入或评测。
 
 以下命令在仓库根目录执行。清单目录需要 `events.json`、`test-events.json` 和 `sources.json`。仅执行第一条 audit 就可以核对窗口和前缀规模，不会启动训练。训练和评测各自需要对应划分的已发布特征。也可以将 `--features "$FEATURES"` 换为 `--clips "$CLIPS"`，直接读取原视频，按需重新编码。使用本地拆分权重时，额外传入 `--vision-file "$VISION"`。
 
@@ -34,7 +49,8 @@ export QWEN=/opt/qwen3.5-4b
 export RUN=runs/windowed-k2-q32
 python stage1/train_windowed.py audit --bundle "$BUNDLE" -k 2 --queries 32
 python stage1/train_windowed.py train --bundle "$BUNDLE" --features "$FEATURES" \
-  --qwen "$QWEN" --init weights/internvideo2-32.safetensors --run "$RUN" -k 2 --queries 32 --ebs 32 --window-batch 8
+  --qwen "$QWEN" --init weights/internvideo2-32.safetensors --run "$RUN" -k 2 --queries 32 \
+  --ebs 32 --event-batch 12 --max-lm-tokens 4096 --window-batch 16
 CKPT=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint"])' "$RUN/latest.json")
 python stage1/train_windowed.py eval --bundle "$BUNDLE" --features "$FEATURES" \
   --qwen "$QWEN" --checkpoint "$RUN/$CKPT" --run "$RUN/test"
