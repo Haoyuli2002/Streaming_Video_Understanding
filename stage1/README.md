@@ -2,7 +2,62 @@
 
 **一个 Observe 是一个训练样本。** 直接取 OneStreamer 的标注区间和对应 caption。Stage 1 不调用在线切分器，不合并短于 6 秒的片段，也不把一个完整描述重复分配给多个预测片段。训练结束后，冻结压缩器，先用标注段评测，再换成规则段，比较同一读出头的检索与回答表现。若以后要用预测段做描述训练，需先获得和该段对齐的描述。
 
-## 数据流
+## 每 k 秒压缩，按事件生成描述
+
+[分段模型](windowed.py) · [训练与评测](train_windowed.py) · [测试](test_windowed.py)
+
+这条独立实验路径使用 Observe500 的原尺寸视觉特征，按事件起点每 k 秒分一次。每秒包含一对 2 FPS 的采样帧。默认 k 为 2，每段共享一套 32 个查询和 Q-Former 权重。短于 k 秒的尾段单独编码，事件结束时清空缓冲区。训练和离线评测沿用标注边界。
+
+```text
+5 秒事件             [0,2)             [2,4)             [4,5)
+                       ↓                 ↓                 ↓
+共享 Q-Former          Z₁                Z₂                Z₃       各 32 × 768
+                       ↓                 ↓                 ↓
+共享视觉解码器       还原前 2 秒       还原中间 2 秒       还原最后 1 秒
+
+按时间拼接 [Z₁, Z₂, Z₃] → 96 × 768 → 投影到 96 × 2560 → 冻结 Qwen → 一条事件描述
+```
+
+- 窗口内先做视觉适配和 LayerNorm，再加从 0 开始的秒级位置编码。可用 `--no-temporal-pe` 关闭。窗口之间按顺序拼接，使用语言模型自身的位置编码。
+- 视觉解码器只读取对应窗口的查询输出和局部时间、行、列坐标。目标是冻结视觉塔 merger 输出的 2560 维特征。每个有效位置计算 1 减余弦相似度，在整个事件的真实位置上取均值。上例的三个窗口权重为 2/5、2/5、1/5。
+- 一条事件只计算一次描述及 EOS 的 NTP，损失为 `caption_ce + visual_weight × visual_cosine_loss`，默认权重 1。两路梯度都更新 Q-Former。用 `--visual-weight 0` 关闭重建分支。评测生成只使用查询输出和固定提示。
+- 每个事件单独调用语言模型，每次更新默认对 32 个事件等权平均。跨轮拼批，最后不足 32 条时按实际事件数归一化。每次最多并行处理同一事件的 8 个等长窗口。
+
+按现有 450/50 清单和默认设置，4,286 条训练事件共 64,811 个窗口，474 条测试事件共 7,099 个窗口。平均每条训练事件向语言模型输入约 484 个视觉 token。最长 812 秒对应 406 个窗口、12,992 个视觉 token。
+
+以下命令在仓库根目录执行。清单目录需要 `events.json`、`test-events.json` 和 `sources.json`。仅执行第一条 audit 就可以核对窗口和前缀规模，不会启动训练。训练和评测各自需要对应划分的已发布特征。也可以将 `--features "$FEATURES"` 换为 `--clips "$CLIPS"`，直接读取原视频，按需重新编码。使用本地拆分权重时，额外传入 `--vision-file "$VISION"`。
+
+```bash
+export BUNDLE=runs/observe500-full-q96-20ep/bundle
+export FEATURES=/models/vit-source2fps-v1
+export QWEN=/opt/qwen3.5-4b
+export RUN=runs/windowed-k2-q32
+python stage1/train_windowed.py audit --bundle "$BUNDLE" -k 2 --queries 32
+python stage1/train_windowed.py train --bundle "$BUNDLE" --features "$FEATURES" \
+  --qwen "$QWEN" --init weights/internvideo2-32.safetensors --run "$RUN" -k 2 --queries 32 --ebs 32 --window-batch 8
+CKPT=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint"])' "$RUN/latest.json")
+python stage1/train_windowed.py eval --bundle "$BUNDLE" --features "$FEATURES" \
+  --qwen "$QWEN" --checkpoint "$RUN/$CKPT" --run "$RUN/test"
+```
+
+使用 `--queries 96 --init weights/internvideo2-96.safetensors` 可对照原生 32+64 查询。恢复时用 `--checkpoint "$RUN/$CKPT"` 替换训练命令的 `--init` 及其参数，复用同一输出目录和配置。每轮保留完整 checkpoint，轮内保留滚动断点。`metrics.jsonl` 分开记录两项损失、总损失和早停计数。评测由 checkpoint 恢复窗口长度与查询数，输出 `test.jsonl` 和 `evaluation.json`。事实正确率仍需对照视频复核。
+
+流式调用时每个事件单独传入一个迭代器，逐秒产生 `[H, W, 2560]` 张量。已满的窗口立即输出，迭代器结束时才输出不足 k 秒的尾段。以下示例在 stage1 目录中使用已加载的冻结语言模型 `frozen`。
+
+```python
+import torch
+from windowed import load_windowed
+
+model = load_windowed(checkpoint_path, device="cuda")
+with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+    windows = list(model.stream(one_event_grids))
+    memory = torch.stack([z for start, end, z in windows])
+    reply = model.generate(memory, frozen)
+    start, end, z = windows[0]
+    decoded = model.visual.reconstruct(z, (end - start, height, width))
+```
+
+## 整段压缩的数据流
 
 1. [observe.py](observe.py) 按 split.csv 的 uid、行号和视频路径匹配 events.jsonl.gz。每个 [start_s, end_s) 从起点每 0.5 秒取一帧，按 2 FPS 采样。若起点没有正好同时间戳的帧，选窗口内的第一帧。随后用采样时刻及之前的最近帧。忽略 release_s、Summary、问题、历史及原标注 fps。标注正文内的时间文本原样保留。
 2. [backbone.py](backbone.py) 将同一 Observe 的相邻采样帧组成不重叠的帧对。输入按 352×192 的像素预算等比缩小，再将宽高四舍五入到 32 的倍数。16∶9 横屏为 352×192，竖屏为 192×352，方形为 256×256。原文件保持不变。Qwen3VLVideoProcessor 关闭二次抽帧。冻结的 Qwen3.5-4B 视觉塔和 merger 每秒输出一组视觉特征。尾部落单时仅重复本段最后一帧。输出形状为 T × H × W × 2560，T 是帧对数，H、W 是合并后的网格。无全局平均池化。

@@ -233,7 +233,8 @@ class VisualDecoder(nn.Module):
         self.read = nn.MultiheadAttention(width, heads, batch_first=True)
         self.out = nn.Linear(width, visual)
 
-    def part(self, memory, index, target, h, w):
+    def predict(self, memory, index, h, w):
+        """Decode coordinates from projected memory alone, optionally in parallel windows."""
         d = self.width // 3
         coords = torch.cat(
             [
@@ -243,19 +244,39 @@ class VisualDecoder(nn.Module):
             ],
             -1,
         )
+        if memory.ndim == 3:
+            coords = coords.expand(len(memory), -1, -1)
         state = self.read(coords, memory, memory, need_weights=False)[0]
-        return (1 - F.cosine_similarity(self.out(state).float(), target.float(), dim=-1)).sum()
+        return self.out(state)
+
+    def reconstruct(self, z, shape, block=4096):
+        """Materialize [T,H,W,C] (or a batch of equal-size grids) for inspection."""
+        t, h, w = shape
+        if min(t, h, w, block) < 1:
+            raise ValueError("Expected positive grid dimensions and block size")
+        memory = self.memory(z)
+        index = torch.arange(t * h * w, device=z.device)
+        parts = [self.predict(memory, idx, h, w) for idx in index.split(block)]
+        return torch.cat(parts, dim=-2).unflatten(-2, (t, h, w))
+
+    def part(self, memory, index, target, h, w):
+        pred = self.predict(memory, index, h, w)
+        return (1 - F.cosine_similarity(pred.float(), target.float(), dim=-1)).sum()
 
     def forward(self, z, frames, block):
         memory = self.memory(z)
-        _, h, w, _ = frames.shape
-        target = frames.detach().flatten(0, 2)
+        if frames.ndim not in (4, 5) or z.shape[:-2] != frames.shape[:-4]:
+            raise ValueError("Expected one matching memory per visual grid")
+        h, w = frames.shape[-3:-1]
+        target = frames.detach().flatten(-4, -2)
         losses = []
-        for begin in range(0, len(target), block):
-            chunk = target[begin : begin + block]
-            idx = torch.arange(begin, begin + len(chunk), device=z.device)
-            losses.append(checkpoint(self.part, memory, idx, chunk, h, w, use_reentrant=False))
-        return torch.stack(losses).sum() / len(target)
+        for i, chunk in enumerate(target.split(block, dim=-2)):
+            idx = torch.arange(i * block, i * block + chunk.size(-2), device=z.device)
+            if torch.is_grad_enabled():
+                losses.append(checkpoint(self.part, memory, idx, chunk, h, w, use_reentrant=False))
+            else:
+                losses.append(self.part(memory, idx, chunk, h, w))
+        return torch.stack(losses).sum() / (target.numel() // target.size(-1))
 
 
 class Stage1(nn.Module):
@@ -283,6 +304,8 @@ def encoder_checkpoint_options(checkpoint):
     """Recover the visual input path of a saved Stage 1 model."""
     weights = checkpoint["model"]
     plan = checkpoint.get("plan", {})
+    if "window_seconds" in plan:
+        raise ValueError("Windowed checkpoint requires windowed.load_windowed or train_windowed.py eval")
     norm = "encoder.vision_layernorm.weight" in weights
     num_queries = weights["encoder.queries"].shape[0]
     if plan.get("memory", {}).get("num_queries", num_queries) != num_queries:
